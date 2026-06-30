@@ -1,0 +1,60 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+      POSTGRES_DB: wallet_ledger
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallet -d wallet_ledger"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  web:
+    build: .
+    # Single dev environment: migrate, then Django's dev server (serves static + auto-reload).
+    command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    environment:
+      SECRET_KEY: dev-insecure-change-me
+      DEBUG: "True"
+      ALLOWED_HOSTS: "localhost,127.0.0.1"
+      DATABASE_URL: postgres://wallet:wallet@db:5432/wallet_ledger
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Added when the async pipeline lands (see AGENTS.md §7, redis-celery skill):
+  # worker:
+  #   build: .
+  #   command: celery -A config worker -l info -Q money,default
+  #   environment: *web-env
+  #   depends_on: [db, redis]
+  # beat:
+  #   build: .
+  #   command: celery -A config beat -l info
+  #   depends_on: [db, redis]
+
+volumes:
+  pgdata:

@@ -1,0 +1,6 @@
+# Runtime dependencies (single environment)
+Django==6.0.6
+djangorestframework==3.17.1
+psycopg[binary]==3.3.4
+django-environ==0.14.0
+gunicorn==26.0.0
