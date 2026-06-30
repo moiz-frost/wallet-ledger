@@ -115,11 +115,12 @@ REST_FRAMEWORK = {
         "rest_framework.permissions.IsAuthenticated",
     ],
     "DEFAULT_RENDERER_CLASSES": [
-        "rest_framework.renderers.JSONRenderer",
+        "apps.common.renderers.EnvelopeJSONRenderer",
     ]
     + (["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
-    # The standard {data}/{error} envelope handler is wired in apps.common (see §15).
-    # "EXCEPTION_HANDLER": "apps.common.exceptions.exception_handler",
+    # Standard {data}/{error} envelope: success wrapped by the renderer above,
+    # errors shaped by this handler (AGENTS.md §15).
+    "EXCEPTION_HANDLER": "apps.common.exceptions.exception_handler",
 }
 
 # --- Logging (structured logging is a planned build task; basic console for now)

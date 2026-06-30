@@ -27,3 +27,9 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"
 # Production default. docker-compose overrides this with runserver for the single dev env.
 CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "3"]
+
+# --- dev: production runtime + test/dev deps (docker-compose builds this target) -
+FROM runtime AS dev
+USER root
+RUN pip install -r requirements-dev.txt
+USER app
