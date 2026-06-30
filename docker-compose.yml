@@ -26,7 +26,9 @@ services:
       - "127.0.0.1:6379:6379"
 
   web:
-    build: .
+    build:
+      context: .
+      target: dev
     # Single dev environment: migrate, then Django's dev server (serves static + auto-reload).
     command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
     environment:

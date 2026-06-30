@@ -484,16 +484,17 @@ A single **central DRF exception handler** maps exceptions → this envelope + t
 | `unauthorized` | 401 | bad/missing token |
 | `forbidden` | 403 | caller doesn't own the resource |
 | `not_found` | 404 | unknown / inaccessible resource |
-| `invalid_state` | 422 | reverse on a non-`COMPLETED` transfer (`InvalidStateError`) |
+| `invalid_state` | 422 | reverse on a non-`COMPLETED` transfer |
 | `insufficient_funds` | 422 | `InsufficientFundsError` |
-| `account_inactive` | 422 | `AccountInactiveError` (frozen/closed) |
-| `currency_mismatch` | 422 | `CurrencyMismatchError` |
+| `account_inactive` | 422 | a frozen / closed account |
+| `currency_mismatch` | 422 | request / account currency mismatch |
 | `rate_limited` | 429 | throttling |
 | `internal_error` | 500 | uncaught |
 
-Domain exceptions (`InsufficientFundsError`, `UnknownAccountError`, `AccountInactiveError`,
-`CurrencyMismatchError`, `InvalidStateError`, `NotAuthorizedError`) live in `common/` and are mapped to
-codes/HTTP centrally — so services stay HTTP-free and responses stay consistent.
+Domain exceptions live in `common/` and are added **as the features that raise them land** (the first
+is `InsufficientFundsError`); authorization and not-found reuse DRF's built-in `PermissionDenied` /
+`NotFound`. All are mapped to codes/HTTP centrally — so services stay HTTP-free and responses stay
+consistent.
 
 ---
 
