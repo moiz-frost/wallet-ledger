@@ -4,7 +4,7 @@ import pytest
 from django.urls import reverse
 from rest_framework import exceptions as drf_exceptions
 
-from apps.common.exceptions import InsufficientFundsError, exception_handler
+from apps.common.exceptions import InsufficientFundsError, RuleViolationError, exception_handler
 from apps.common.renderers import EnvelopeJSONRenderer
 
 
@@ -36,6 +36,14 @@ def test_domain_error_custom_message_and_details():
         "message": "short by 500",
         "details": {"shortfall_minor": 500},
     }
+
+
+def test_rule_violation_error_maps_to_422():
+    # Validators raise RuleViolationError; it flows through the DomainError branch.
+    resp = exception_handler(RuleViolationError("amount_minor must be greater than 0."), {})
+    assert resp.status_code == 422
+    assert resp.data["error"]["code"] == "rule_violation"
+    assert resp.data["error"]["message"] == "amount_minor must be greater than 0."
 
 
 def test_drf_validation_error_is_422_with_details():

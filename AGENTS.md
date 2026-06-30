@@ -78,9 +78,9 @@ One schema; tables may FK each other freely. Grouped by concern below.
 | column | type | notes |
 |---|---|---|
 | `id` | UUID PK | |
-| `account_id` | string, UNIQUE | public id |
+| `account_id` | string (indexed) | public id; **uniqueness enforced in app** (no DB unique) |
 | `account_type` | enum `USER`/`SYSTEM` | SYSTEM = bookkeeping (e.g. `external_clearing`) for balanced topups |
-| `owner_id` | FK → Django user, null for SYSTEM | authorization: caller may only transfer from accounts they own |
+| `owner_id` | FK → Django user (`db_constraint=False`), null for SYSTEM | authorization: caller may only transfer from accounts they own |
 | `currency` | char(3) | |
 | `status` | enum `ACTIVE`/`FROZEN`/`CLOSED` | |
 | `created_at`, `updated_at` | timestamptz | |
@@ -92,23 +92,26 @@ One schema; tables may FK each other freely. Grouped by concern below.
 | `transaction_id` | UUID | groups the legs of ONE movement |
 | `reference` | string | business id = the creating `transfer_id`; **same across the two legs of one movement** (a reversal is a separate transfer, so it carries its own reference; the link lives in `transfers.reverses_transfer_id`) |
 | `kind` | enum | `TRANSFER`/`TOPUP`/`REVERSAL`/`ADJUSTMENT` |
-| `account_id` | UUID → accounts | |
+| `account_id` | FK → accounts (`db_constraint=False`) | integrity enforced in app |
 | `direction` | enum `DEBIT`/`CREDIT` | |
-| `amount_minor` | bigint, `CHECK (> 0)` | magnitude, always positive (minor units) |
+| `amount_minor` | bigint | magnitude, > 0 (**validated by `check_amount_positive` in the ledger validators**, invoked by the posting service — not a DB CHECK) |
 | `balance_after` | bigint | running balance (in **minor units**) right after this line |
-| `is_system` | bool | denormalized from the account — lets the no-overdraft CHECK skip SYSTEM accounts |
 | `currency` | char(3) | |
 | `created_at` | timestamptz | |
-| | | **`CHECK (is_system OR balance_after >= 0)`** ← DB-level no-overdraft floor for USER accounts |
 
 - **Balance is derived, not stored separately:** `balance(account)` = `balance_after` of its **latest
   entry** (index `(account_id, id DESC)`); default 0 if no entries. No `account_balances` table.
 - **Sign convention:** `balance = credits − debits`. Transfer = `DEBIT sender` + `CREDIT receiver`.
   Topup = `DEBIT external_clearing (SYSTEM)` + `CREDIT user`.
-- **No-overdraft has a DB backstop:** the partial `CHECK (is_system OR balance_after >= 0)` enforces
-  non-negative balances for USER accounts at the DB level (SYSTEM accounts may go negative). The in-lock
-  service check is the first line; this CHECK is the hard floor; reconciliation verifies it. (Balance is
-  derived, so there is no balance *column* to CHECK — the floor lives on `balance_after`.)
+- **No-overdraft is enforced in the posting service, under the account row lock:** re-read the latest
+  `balance_after` and reject a USER debit that would go negative (SYSTEM accounts may go negative — the
+  bookkeeping counterweight). **By design the DB carries minimal constraints and models stay thin** —
+  row-local invariants (amount > 0, owner↔type) live in **pure validators** (`apps/*/validators.py`,
+  invoked by the service); stateful rules (no-overdraft, currency match, idempotency) in the **service**;
+  FKs use `db_constraint=False`; and the *only* retained DB constraints are the idempotency/dedup
+  uniques. This
+  trades DB-enforced guarantees for write throughput, simpler dumps, and shard-friendliness;
+  reconciliation (§9) verifies the money invariants continuously. (Rationale + trade-off in DESIGN §8.)
 
 ### Transfers
 
@@ -116,20 +119,20 @@ One schema; tables may FK each other freely. Grouped by concern below.
 | column | type | notes |
 |---|---|---|
 | `id` | UUID PK | |
-| `transfer_id` | string, UNIQUE | public id, `txf_…` |
+| `transfer_id` | string (indexed) | public id, `txf_…`; uniqueness enforced in app |
 | `idempotency_key` | string, **required** | from the `Idempotency-Key` **header**; reused on retries |
-| `sender_account_id` | FK → `accounts` | |
-| `receiver_account_id` | FK → `accounts` | |
-| `amount_minor` | bigint, `CHECK (> 0)` | |
+| `sender_account_id` | FK → `accounts` (`db_constraint=False`) | |
+| `receiver_account_id` | FK → `accounts` (`db_constraint=False`) | |
+| `amount_minor` | bigint | > 0, validated in the serializer/service |
 | `currency` | char(3) | |
 | `status` | enum | exactly `PENDING`/`PROCESSING`/`COMPLETED`/`FAILED` (the brief's four) |
 | `failure_reason` | string null | `insufficient_funds`, `unknown_account`, `account_frozen`, … |
 | `ledger_transaction_id` | UUID null | the ledger movement this row posted |
 | `kind` | enum `TRANSFER`/`REVERSAL` | a reversal is **its own row**, not an annotation on the original |
-| `reverses_transfer_id` | FK → `transfers` null, **UNIQUE** | set on a `REVERSAL` row → the transfer it undoes; `UNIQUE` = at most one reversal per transfer (reverse idempotency) |
+| `reverses_transfer_id` | FK → `transfers` null (`db_constraint=False`), **UNIQUE** | reverse-idempotency primitive: at most one reversal per transfer |
 | `attempts` | int default 0 | |
 | `created_at`, `updated_at`, `processing_started_at`, `completed_at` | timestamptz | |
-| | | **`UNIQUE (sender_account_id, idempotency_key)`** ← the DB-level idempotency backstop |
+| | | **`UNIQUE (sender_account_id, idempotency_key)`** ← a retained DB constraint (idempotency concurrency primitive) |
 
 ### Event infrastructure (one shared pair — also the durable audit log)
 
@@ -200,9 +203,9 @@ with transaction.atomic():
   on concurrent A→B / B→A). This is a classic deadlock vector we explicitly design out.
 - **Debit and credit are inseparable** — both committed or neither. A failed posting **rolls back**
   cleanly (nothing to compensate).
-- **No-overdraft** is checked in the posting service INSIDE the lock (re-read latest `balance_after`,
-  reject if a USER account would go negative; SYSTEM accounts skip it) — AND backed by the partial DB
-  `CHECK (is_system OR balance_after >= 0)` on `ledger_entries` (§4) as a hard floor.
+- **No-overdraft** is enforced in the posting service INSIDE the lock (re-read latest `balance_after`,
+  reject if a USER account would go negative; SYSTEM accounts skip it). There is **no DB CHECK** — DB
+  constraints are minimal by design (§4); reconciliation (§9) verifies the invariant.
 - **Zero-sum invariant:** per `transaction_id`, `SUM(credit) == SUM(debit)` — asserted in-lock and verified by reconciliation (§9).
 - **Same-currency only (no FX):** reject (`422 currency_mismatch`) unless `request.currency == sender.currency == receiver.currency`, validated before posting.
 
@@ -337,7 +340,7 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 ## 11. INVARIANTS — MUST NEVER VIOLATE
 
 1. **Never mutate a balance directly.** Money only moves by writing `ledger_entries` (double-entry). Balance is derived from `balance_after`.
-2. **`ledger_entries` is append-only.** Never UPDATE or DELETE a posted entry. Corrections = new compensating entries (REVERSAL).
+2. **`ledger_entries` is append-only.** Never UPDATE or DELETE a posted entry. Corrections = new compensating entries (REVERSAL). Enforced by service discipline (the posting service only inserts) and, in production, a restricted DB role (REVOKE UPDATE, DELETE) — the thin model carries no guard.
 3. **Debit and credit are one atomic transaction.** Both commit or neither. Per `transaction_id`, debits == credits.
 4. **Always lock accounts in ascending id order** under `select_for_update`. Re-check balance/status *inside* the lock.
 5. **Every state change emits an event** (via the outbox, same txn) — events are the audit trail + the async mechanism. (Single domain: FKs between tables are fine.)
@@ -380,8 +383,9 @@ across §4–§11 and §16.
   (rollback-after-publish / commit-without-publish). We use a **transactional outbox + ack-after-process**.
 - **Role-ordered locking** (deadlocks under concurrent A→B / B→A). We lock in **deterministic
   ascending-id order** and retry on deadlock.
-- **In-code-only balance guards.** We add a DB **`CHECK (balance_after >= 0)`** for USER entries as a
-  hard floor.
+- **Unprotected check-then-act for idempotency.** App-level "check then insert" races under concurrency,
+  so we keep one DB `UNIQUE(sender, idempotency_key)` as the concurrency primitive. (Other value/integrity
+  checks deliberately live in the app, not the DB — see §4 / DESIGN §8.)
 - **Inert dead-letter queues.** Exhausted money jobs land in a `dead` state that **alerts** and supports
   inspect/replay — never a silent drop.
 - **Time-based sweeps mistaken for reconciliation.** We run a true ledger-integrity job (per-account,

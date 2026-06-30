@@ -1,7 +1,7 @@
 """Domain exceptions + the central DRF exception handler (AGENTS.md §15, invariants 11-12).
 
-Services raise these domain exceptions and never touch HTTP. One handler maps both domain and
-DRF exceptions onto the standard error envelope:
+Services and validators raise these domain exceptions and never touch HTTP. One handler maps both
+domain and DRF exceptions onto the standard error envelope:
 
     {"error": {"code": "<machine_code>", "message": "<human>", "details": {...}}}
 """
@@ -34,9 +34,19 @@ class InsufficientFundsError(DomainError):
     message = "Insufficient funds."
 
 
+class RuleViolationError(DomainError):
+    """A row-local invariant / business-rule violation raised by a validator or service
+    (e.g. amount > 0, owner↔type, currency match). One shared 422 for these rather than a
+    class per rule; the message carries the specifics."""
+
+    code = "rule_violation"
+    status_code = 422
+    message = "Business rule violated."
+
+
 # Add further DomainError subclasses here as the features that raise them land
-# (e.g. account-inactive, currency-mismatch, invalid-state). Authorization and
-# not-found reuse DRF's built-in PermissionDenied / NotFound, mapped below.
+# (e.g. account-inactive, invalid-state). Authorization and not-found reuse DRF's
+# built-in PermissionDenied / NotFound, mapped below.
 
 
 # DRF exception class -> (code, http status). ValidationError is handled separately.
@@ -66,7 +76,7 @@ def exception_handler(exc, context):
         return _envelope(exc.code, exc.message, exc.status_code, exc.details)
 
     if isinstance(exc, drf_exceptions.ValidationError):
-        # Field/validation errors: 422 with the structured detail (per §15).
+        # Request-shape errors (serializers): 422 with the structured detail (per §15).
         return _envelope("validation_error", "Validation failed.", 422, details=exc.detail)
 
     response = drf_exception_handler(exc, context)

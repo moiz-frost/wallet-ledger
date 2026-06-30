@@ -86,7 +86,9 @@ and reusable by the worker.
   `currency`, `status` (`ACTIVE`/`FROZEN`/`CLOSED`).
 - **`ledger_entries`** — *immutable, append-only* postings: `id`, `transaction_id` (groups the legs of
   one movement), `reference` (the originating `transfer_id`), `kind`, `account_id`, `direction`
-  (`DEBIT`/`CREDIT`), `amount_minor` (`>0`), `balance_after`, `is_system`, `currency`, `created_at`.
+  (`DEBIT`/`CREDIT`), `amount_minor`, `balance_after`, `currency`, `created_at`. Append-only is enforced
+  by service discipline (insert-only) and a restricted prod DB role (REVOKE UPDATE, DELETE), not by the
+  (thin) model.
 - **`transfers`** — the saga/job record: `id`, `transfer_id`, `idempotency_key`, sender/receiver FKs,
   `amount_minor`, `currency`, `status` (`PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `failure_reason`,
   `ledger_transaction_id`, `kind` (`TRANSFER`/`REVERSAL`), `reverses_transfer_id`, timestamps.
@@ -95,9 +97,14 @@ and reusable by the worker.
   also the durable audit log.**
 - **`inbox_events`** — `(event_id, consumer)` PK, `processed_at` — consumer dedup + ack record.
 
-Key constraints: `UNIQUE(sender_account_id, idempotency_key)` (transfer idempotency);
-`UNIQUE(reverses_transfer_id)` (one reversal per transfer); `CHECK (is_system OR balance_after >= 0)`
-(no-overdraft floor for USER accounts); `CHECK (amount_minor > 0)`.
+**DB constraints are deliberately minimal** (for write throughput, simpler dumps, and shard-friendliness):
+the *only* DB constraints are the idempotency/dedup uniques — `UNIQUE(sender_account_id, idempotency_key)`
+(transfer idempotency) and `UNIQUE(reverses_transfer_id)` (one reversal per transfer), which are
+concurrency primitives that can't be enforced safely in app code. FKs use `db_constraint=False`, and
+models stay thin (structure only). All other value/integrity rules are enforced in app code: row-local
+invariants (amount > 0, owner↔type) in pure validators (`apps/*/validators.py`) invoked by the service,
+and stateful rules (no-overdraft for USER under the row lock, currency match, unique `account_id`) in the
+service. The reconciliation job verifies the money invariants continuously regardless. See §8.
 
 ### Why this schema
 
@@ -192,8 +199,8 @@ half-done work.
   alert + report; **never auto-mutates**.
 
 **Correctness guarantees:** no partial updates (atomic txn); no double-spend (lock + re-check at
-posting); no lost or double-applied transfer (outbox + inbox); no negative USER balance (in-lock check +
-DB `CHECK`); deadlock-free under concurrent `A→B`/`B→A` (deterministic ascending-id lock order).
+posting); no lost or double-applied transfer (outbox + inbox); no negative USER balance (in-lock service
+check + reconciliation); deadlock-free under concurrent `A→B`/`B→A` (deterministic ascending-id lock order).
 
 ---
 
@@ -263,7 +270,8 @@ system's reasoning.
 | **Topup / reverse** | Synchronous admin ops | Async like transfers | Only the **core transfer** must be async (brief). Admin ops are immediate and reuse the same posting service. |
 | **Reversal** | Separate `transfers` row (`kind=REVERSAL`) | Annotating the original (`reversed_at` fields) | Original stays **immutable**; reversal is first-class + independently idempotent. Cost: lineage is a 2-step query. |
 | **Concurrency** | Pessimistic `SELECT FOR UPDATE`, ascending-id order | Optimistic / advisory / distributed locks | Simple, deadlock-safe, correct for money. Cost: serializes a hot account — the single-primary write ceiling. |
-| **No-overdraft** | In-lock check + partial `CHECK (balance_after >= 0)` | DB `CHECK` on a balance *column* | Impossible to CHECK a derived balance, so the floor sits on `balance_after` for USER entries + service guard + reconciliation. |
+| **No-overdraft** | In-lock service check + reconciliation | DB `CHECK` | Enforced in the posting service under the row lock (concurrency-safe), then verified by reconciliation — see the DB-constraints row below. |
+| **DB constraints** | Minimal — validate in the app (thin models; row-local invariants in pure validators, stateful rules in the service); keep only the idempotency/dedup uniques | Full DB constraints (CHECK, FK, all uniques) | Write throughput, simpler dumps, shard-friendliness. Trade-off: value checks, referential integrity, and no-overdraft now rely on app code + reconciliation. The lone exceptions are the idempotency uniques — concurrency primitives app code can't safely replace. |
 | **Consistency** | Strong (single primary + locks) | Eventual / sharded up front | Correctness over throughput — the right trade for money; shard only when scale demands it. |
 
 ---
