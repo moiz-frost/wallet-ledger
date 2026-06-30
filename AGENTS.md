@@ -197,7 +197,7 @@ with transaction.atomic():
 ```
 
 - **Lock ordering is always ascending account id.** Never lock by sender/receiver role (that deadlocks
-  on concurrent A→B / B→A). This is the bug we explicitly avoid from Mamo.
+  on concurrent A→B / B→A). This is a classic deadlock vector we explicitly design out.
 - **Debit and credit are inseparable** — both committed or neither. A failed posting **rolls back**
   cleanly (nothing to compensate).
 - **No-overdraft** is checked in the posting service INSIDE the lock (re-read latest `balance_after`,
@@ -321,7 +321,7 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 - **Rate limiting / abuse prevention:** DRF throttling (`ScopedRateThrottle`, backed by the Redis cache)
   — a tighter scope on the money endpoints (`POST /transfers`, `/topup`, `/reverse`), keyed on the auth
   token plus a per-IP backstop, returning the `429 rate_limited` envelope. (Key on the verified token,
-  not an unverified JWT field — cf. §12.9's Mamo bug.)
+  not an unverified JWT field — a forged `sub` must not dilute another user's limit.)
 
 ### Compliance
 - **System of record:** the immutable `ledger_entries` + append-only `outbox_events` (never purged) are
@@ -351,134 +351,43 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 
 ---
 
-## 12. Mamo techniques & improvements (evidence-backed reference)
+## 12. Engineering principles — patterns we adopt & anti-patterns we avoid
 
-This system deliberately copies the strengths and fixes the gaps of Mamo's real production wallet.
-Below is the full catalog: each Mamo technique, where it lives in the Mamo codebase, and the stronger
-version we build. Extracted from the Mamo monorepo and adversarially verified (every `file:line` was
-re-opened and confirmed). **`file:line` paths are relative to the Mamo monorepo root**, and document
-*why* our design differs — they are not part of this project.
+The design distils hard-won patterns from production wallet/ledger systems. This section states the
+principles we follow and the failure modes we deliberately design out. The deeper rationale and the
+rejected alternatives live in [`DESIGN.md`](DESIGN.md) §8; these principles are realized concretely
+across §4–§11 and §16.
 
-**Legend:** ✅ = copy as-is · ⚠️ = Mamo gap we beat.
+### Patterns we adopt
+- **No partial state on failure** — a failed money movement commits nothing; corrections are new
+  compensating entries, never edits to a posted one.
+- **Atomic debit+credit under pessimistic locks**, with a **lock-then-recheck-status** guard so a
+  retried or duplicate worker run is a safe no-op.
+- **Money as integer minor units** — never floats; the currency scale is explicit.
+- **A guarded lifecycle** with an explicit, lock-claimed `PROCESSING` state, so a crashed worker leaves
+  a recoverable row for the sweeper.
+- **An append-only journal** of every money movement, plus mandatory who/why on manual adjustments.
+- **Event producer→consumer flow**, fail-closed input-validation at the boundary, and rate limiting.
 
-### TL;DR — the one thing to know
-
-Mamo is a real production wallet, but it is **not a textbook double-entry ledger**. Its money model is
-a **mutable cached balance** (`account_balances.balance_cents`) **+ hold/escrow column**
-(`hold_balance_cents`) **+ an append-only "activities" journal** (credit/debit legs) **+ balance
-snapshots** (`balance_histories`), with money moved under **pessimistic row locks inside a DB
-transaction**. Pragmatic and battle-tested — but the take-home is graded on *ledger-based / double-entry
-accounting*, *PENDING/**PROCESSING**/COMPLETED/FAILED*, and *API-layer idempotency*, the exact three
-places Mamo took shortcuts. **Strategy: copy Mamo's bones, fix its gaps** (the gap-fixes are the
-"trade-offs / what I'd improve" narrative).
-
-### Copy directly (Mamo's strengths)
-1. Hold/escrow balance + compensation (refund on failure) — §12.1
-2. Atomic debit+credit under `FOR UPDATE` locks with **lock-then-recheck-status** idempotency — §12.8
-3. Integer minor-units money (no floats) — §12.1
-4. The `Charge`/`Withdrawal` **state-machine-with-guards-and-lock** lifecycle — §12.7
-5. Append-only activities journal + mandatory who/why on adjustments — §12.5
-6. Event producer→consumer flow + rate limiting + boundary input-validation contracts — §12.6, §12.9
-
-### Beat Mamo on these (its real gaps = our differentiation)
-1. **True double-entry `ledger_entries`** with balance derived, not a mutable column — §12.1
-2. **Unique DB constraint on idempotency key** + rescue-on-conflict (Mamo has *none*) — §12.2
-3. **Explicit `PROCESSING` state** claimed under lock (Mamo skips it on `Transfer`) — §12.7
-4. **Ack-after-process + transactional outbox** (Mamo acks-before-process → loses messages on crash) — §12.3, §12.6
-5. **DLQ + death handler that alerts** for exhausted money jobs (Mamo's DLQ is inert) — §12.10
-6. **Deterministic lock ordering + retry-on-deadlock** — §12.8
-7. **DB `CHECK (balance_after >= 0)` for USER entries** (balance is derived, so the floor sits on the entry, not a column) — §12.8
-8. **Ledger reconciliation job** (invariant check), not just a timeout sweep — §12.10
-
-### 12.1 Data Modelling
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Hold/escrow balance** (`balance_cents` + `hold_balance_cents`; reserve→release/refund) — prevents double-spend during async. ✅ | `customer-app-backend/app/models/account_balance.rb:50-73` | We don't use holds (single-phase posting); back no-overdraft with a DB `CHECK` on `balance_after` (Mamo only guards in Ruby). |
-| **Mutable cached balance** — source of truth is the column, not entries. ⚠️ | `customer-app-backend/app/models/account_balance.rb:98-110`, `db/schema.rb:18-28` | Derive balance from immutable entries; cache is rebuildable. (We use `balance_after` on entries.) |
-| **Quasi-double-entry via `Activity`** (direction enum, two legs per transfer). | `customer-app-backend/app/models/activity.rb:137`, `app/services/transfer_service.rb:171-196` | Real double-entry: shared `transaction_id`, enforce `SUM(legs)==0`, polymorphic source (Mamo TODO `MPA-2422` at `activity.rb:115`). |
-| **Money as integer minor units** via money-rails `monetize` — no floats. ✅ | `customer-app-backend/app/models/account_balance.rb:34`, `config/initializers/money.rb` | Copy it; guard non-2-decimal currencies (JOD=3, JPY=0). |
-| **Append-only balance snapshots** (`balance_histories`). | `customer-app-backend/app/models/account_balance.rb:112`, `db/schema.rb:247` | Stores resulting balance, not deltas, and is soft-deletable; we store `balance_after` per immutable entry. |
-| **Per-domain transaction tables** (no unified ledger); m2p has immutable `original_id` reversal-linkage. | `engines/m2p/app/models/m2p/transaction.rb:28` | One canonical ledger; reversals = new compensating entries (we kept this instinct). |
-
-### 12.2 Idempotency
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Shared `IdempotencyKeyable` concern**, 24h windowed lookup. | `customer-app-backend/app/models/concerns/idempotency_keyable.rb`, `app/models/transfer.rb:48` | 24h TTL means a day-2 retry creates a 2nd transfer; we use a mandatory client key + a hard unique constraint. |
-| **API-layer SELECT-before-INSERT gate.** ⚠️ | `customer-app-backend/app/concepts/api/v2/transfers/operation/create.rb:77-152` | Non-atomic → concurrent duplicates both insert. We add `UNIQUE` + rescue-on-conflict. (Method even misspelled `idempotancy_check`.) |
-| **DB indexes on `idempotency_key` are NON-unique** — zero DB enforcement (grep-verified). ⚠️ | `customer-app-backend/db/schema.rb:1032`, migration `20191115142333_create_transfers.rb:19` | `UNIQUE (sender_account_id, idempotency_key)` — make the DB the final arbiter. |
-| **Withdrawals replay prior resource with HTTP 409.** | `customer-app-backend/app/controllers/api/v2/withdrawals_controller.rb:5,68,81` | Prefer returning 200/201 with the original response on replay. |
-
-### 12.3 Asynchronous Processing
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Sidekiq** (6.5.8) with latency-tiered queues (now/soon/later/eventually). | `customer-app-backend/config/sidekiq.yml` | Dedicate a capacity-reserved queue to money-movement so it isn't head-of-line blocked. |
-| **Event-driven Google Pub/Sub** path (initiate→topic→listener→debit/credit). | `customer-app-backend/app/services/business_transfer_initiate_service.rb`, `app/lib/pubsub_workers/base.rb` | ⚠️ Consumer acks **before** `perform` (`base.rb:53`) → message lost on crash. Ack **after** success + idempotent consumer. |
-| **HTTP 202 + scheduled poller** (`perform_in(10.minutes)`). ✅ | `customer-app-backend/app/concepts/api/v2/cards/operation/charge_and_transfer.rb` | Webhook-driven finalize + bounded exponential-backoff poller. |
-| **Plain `Sidekiq::Worker`** (`ApplicationJob` empty; deadlock retry commented out). | `customer-app-backend/app/jobs/application_job.rb` | Enable retry-on-deadlock with backoff. |
-
-### 12.4 Failure Handling & Resilience
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Hold-balance compensation** (reserve→release/refund) = SAGA-style. ✅ | `customer-app-backend/app/models/account_balance.rb:50-73` | Add DB `CHECK` invariant. |
-| **Scheduled reconciliation sweep** for stuck pending transfers. ✅ | `customer-app-backend/app/workers/find_outdated_transfers_worker.rb`, `app/queries/transfers/outdated_query.rb`, `app/workers/refund_transfer_worker.rb` | ⚠️ Only sweeps `link`/`nearfield` — crashed `direct` transfer's hold never reclaimed; `pluck(:id)` can double-enqueue. Sweep any pending past timeout; use `FOR UPDATE SKIP LOCKED`. |
-| **Idempotent card-reversal worker** (locks + raise-to-retry, dedup). | `common-m2p-engine-gem/lib/m2p/workers/m2p/reversal_handler_worker.rb:8,26`, `customer-app-backend/app/services/mamo_cards/hooks/reversal.rb:23` | Add `sidekiq_retries_exhausted` death handler that pages — a stuck reversal = double-charge. |
-| **Bounded timeouts** on external bank/card HTTP. ✅ | `customer-app-backend/app/services/mamo_banking_service/client.rb:82,90` | **No circuit breaker anywhere** — add one (Stoplight/Semian). |
-| **Insufficient balance via status flag** + reason in metadata. ⚠️ | `customer-app-backend/app/services/transfer_service.rb:75,98,188`, `app/models/account_balance.rb:102` | **Verified bug:** insufficient raises `ActiveRecord::Rollback`, not caught by `rescue RecordInvalid` → stays `pending`, not `failure`. Map cleanly to FAILED. |
-
-### 12.5 Auditability
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **PaperTrail versioning** on 21 models (whodunnit + admin groups). | `customer-app-backend/app/models/account.rb:92`, `db/schema.rb:1150` | ⚠️ **Off by default on API/worker path** (`config/initializers/paper_trail.rb:4`) — async money movement isn't versioned. Make the ledger the always-on audit source. |
-| **Append-only `activities` journal** per money movement. ✅ | `customer-app-backend/app/models/activity.rb:116`, `app/services/transfer_service.rb:204` | Add NOT-NULL/append-only DB guarantee + polymorphic source. |
-| **`balance_adjustments`** with mandatory `admin_user_id` + `reason`. ✅ | `customer-app-backend/app/models/balance_adjustment.rb:55,81`, `db/schema.rb:230` | Structured reason enum + maker-checker over a threshold. |
-| **`fraud_events`** append-only fraud-decision audit. | `customer-app-backend/app/models/fraud/event.rb:24` | Capture rule/model version for reproducibility. |
-
-### 12.6 Event-Driven Architecture
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Pub/Sub publish on state change** + `Events::Base` envelope. ⚠️ | `customer-app-backend/app/services/business_transfer_initiate_service.rb:16`, `app/models/events/base.rb:24` | **No transactional outbox** — publish inside the AR txn can rollback-after-publish / commit-without-publish. Use the outbox pattern. |
-| **Pub/Sub subscriber finalizes the ledger.** | `customer-app-backend/app/services/business_transfer_process_service.rb:13,50` | At-most-once ack; `publish_async` swallows failures. Ack after process; sync publish for money events. |
-| **Inbound webhooks → event pipeline** with stale-event guard. | `customer-app-backend/app/controllers/api/v2/identification_callbacks_controller.rb:17` | Second-resolution guard mis-orders; carry a monotonic sequence; persist raw events for dedup/replay. |
-
-### 12.7 Transfer Lifecycle / State
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **`Transfer` status is a plain enum** (`pending`→`success`/`failure`), mutated inside the locked txn — **no `PROCESSING`, no guards**. ⚠️ | `customer-app-backend/app/models/transfer.rb:74,93`, `db/schema.rb:1012` | Add an explicit `processing` state **claimed under lock** + `processing_started_at` for crash recovery. |
-| **AASM state machine exists** on `Charge`/`Withdrawal`/`Topup` (`requires_lock`, guards, callbacks). ✅ | `customer-app-backend/app/models/charge.rb:82-122`, `app/models/withdrawal.rb:95-123` | Copy onto the transfer model: guarded `process`, lock, after-commit event hooks. |
-| Status stored as bare smallint. | `customer-app-backend/db/schema.rb:1012` | Native enum / CHECK so invalid status is impossible at the DB. |
-
-### 12.8 Concurrency & Atomicity
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Atomic debit+credit** = DB txn + `lock!`/`with_lock` (FOR UPDATE) on both balances. ✅ | `customer-app-backend/app/services/transfer_service.rb:171-200` | ⚠️ Locks by **role** (deadlock-prone on A→B/B→A). Lock by ascending account id + retry-on-deadlock. |
-| **Lock-then-recheck status guard** (re-reads `pending?` under lock). ✅ | `customer-app-backend/app/services/transfer_service.rb:142`, `app/services/topup_account_service.rb:13` | Copy it; add the explicit PROCESSING state. |
-| **In-memory underflow guards** (`raise ActiveRecord::Rollback`). | `customer-app-backend/app/models/account_balance.rb:102` | Add DB `CHECK`. Verified: zero CHECK constraints, zero `lock_version` repo-wide. |
-| **Unlocked pre-check** of balance before the lock (card auth). ⚠️ | `customer-app-backend/app/services/mamo_cards/hooks/authorization.rb:52,102` | Stale read → two auths can both pass then overdraw. Re-read balance inside the lock. |
-| **Pessimistic row locks only** (no optimistic/advisory/distributed). | `customer-app-backend/app/services/transfer_service.rb:200` | Fine; document the single-primary scaling ceiling + SERIALIZABLE option. |
-
-### 12.9 Security & Auth
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Bearer-token auth** with dual JWT (HS256 + RS256), algo pinned, issuer/audience/revocation checked. | `customer-app-backend/app/controllers/api/v2/api_controller.rb:14,55,77`, `lib/auth/token.rb:49,67` | Simple token suffices here; note HS256 symmetric secret → prefer RS256 + JWKS rotation. |
-| **Per-action authorization (Pundit)** + tenant-scoped queries (IDOR prevention). ✅ | `customer-app-backend/app/controllers/api/v2/api_controller.rb:30` | Add fail-closed `verify_authorized`. |
-| **dry-validation contracts** — typed coercion + allowlists, fail-closed. ✅ | `customer-app-backend/app/concepts/api/v2/cards/schema/charge_and_transfer.rb:12` | ⚠️ `Transfer` create has **no** contract (unlike `BusinessTransfer`). Validate `idempotency_key` + `amount` at the boundary. |
-| **HMAC-SHA256 webhook verification.** ⚠️ | `customer-app-backend/app/lib/veriff/payload_security_check.rb:42` | `casecmp(...).zero?` is **not constant-time** → use constant-time compare + timestamp/nonce. |
-| **rack-attack rate limiting** (exponential login backoff). ✅ | `customer-app-backend/config/initializers/rack_attack.rb:70,96,104` | ⚠️ Keys on **unverified** `JWT.decode(token,nil,false)['sub']` (forgeable). Add per-IP backstop. |
-
-### 12.10 Scaling & Bonus
-| Mamo technique | Evidence | Better version |
-|---|---|---|
-| **Stuck-transfer recovery sweep.** | `customer-app-backend/app/workers/find_outdated_transfers_worker.rb` | Time-based, not true reconciliation. Add periodic `balance == SUM(entries)` invariant check + discrepancy report. |
-| **Pub/Sub dead-letter topic** with delivery cap (Terraform). | `common-terraform/payments/production/cloud_pubsub.tf:44` | ⚠️ Inert — consumer acks-before-process and nothing alerts on DL depth. Fix ack order + DLQ consumer that pages + replays. |
-| **Sidekiq priority queues + per-subscriber K8s deploys.** | `customer-app-backend/infra/k8s/helm/chart/templates/deployments/pubsub_workers.yaml` | Static (`worker:1` prod). Use KEDA HPA on queue depth + PodDisruptionBudget. |
-| **Sentry + lograge structured logs + gated Sidekiq Web UI.** ✅ | `customer-app-backend/config/initializers/sentry.rb`, `config/initializers/lograge.rb` | No metrics/APM in this repo. Emit domain counters (transfers.completed/failed, ledger.discrepancy, queue latency, DLQ depth). |
-
-### Verification notes
-All techniques were re-checked by adversarial verifiers that re-opened each `file:line`; every core
-claim held. Corrections folded in: Sidekiq **6.5.8** (Gemfile pins `~> 6.5.7`); `OutdatedQuery` is in
-`app/queries/` (not `app/lib/`); `account_balances` table at `schema.rb:18-28`; `with_lock` in
-`reversal.rb` opens at line 23 (credit at 44); the `Negative balance` raise is at
-`account_balance.rb:102`.
+### Anti-patterns we avoid
+- **Mutating a cached balance column.** Balance is *derived* from immutable entries — provable,
+  rebuildable, and drift-free.
+- **App-layer-only idempotency** (SELECT-before-INSERT, which races). We enforce a **unique DB
+  constraint** and replay the original on conflict.
+- **No intermediate state.** A transfer that jumps straight `PENDING → COMPLETED` can't be recovered
+  after a mid-flight crash — hence the explicit `PROCESSING` claim.
+- **Ack-before-process** (loses messages on crash) and **publishing inside the DB transaction**
+  (rollback-after-publish / commit-without-publish). We use a **transactional outbox + ack-after-process**.
+- **Role-ordered locking** (deadlocks under concurrent A→B / B→A). We lock in **deterministic
+  ascending-id order** and retry on deadlock.
+- **In-code-only balance guards.** We add a DB **`CHECK (balance_after >= 0)`** for USER entries as a
+  hard floor.
+- **Inert dead-letter queues.** Exhausted money jobs land in a `dead` state that **alerts** and supports
+  inspect/replay — never a silent drop.
+- **Time-based sweeps mistaken for reconciliation.** We run a true ledger-integrity job (per-account,
+  per-transaction, and system-wide `SUM == 0`).
+- **Audit behind a feature flag.** The immutable ledger + the append-only event log are the always-on
+  system of record.
 
 ---
 
@@ -549,7 +458,7 @@ key **replays the original** (`200`), not an error.
 ## 15. Code & API conventions
 
 ### Service layer (business logic ≠ application logic)
-Business logic lives in **service functions/objects**, never in views or serializers (the Mamo pattern):
+Business logic lives in **service functions/objects**, never in views or serializers:
 - `accounts/services.py` — `create_account()`, `get_balance()`
 - `ledger/services.py` — `post_double_entry(reference, kind, legs)` (the atomic, locked posting)
 - `transfers/services.py` — `initiate_transfer(...)`, `process_transfer(transfer_id)`, `reverse_transfer(...)`
@@ -629,7 +538,7 @@ account, funds for exactly one transfer* — is the single most important proof 
   out per queue. The outbox decouples request throughput from processing throughput, so bursts queue
   instead of failing (the `202` + async model absorbs spikes).
 - **Worker autoscaling on queue depth** (e.g. KEDA on Celery/Redis queue length) — grow the `money`
-  fleet with load, shrink when idle. (Mamo ran a static `worker:1` — a gap.)
+  fleet with load, shrink when idle.
 - **The DB is the write ceiling.** Ledger posting needs strong consistency + row locks, so writes stay
   on a single primary. Mitigations, in order of escalation:
   - **Read replicas** for balance/ledger/status GETs (read-heavy). Authoritative checks stay on the
