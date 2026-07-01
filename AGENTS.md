@@ -107,8 +107,9 @@ One schema; tables may FK each other freely. Grouped by concern below.
   `balance_after` and reject a USER debit that would go negative (SYSTEM accounts may go negative — the
   bookkeeping counterweight). **By design the DB carries minimal constraints and models stay thin** —
   row-local invariants (amount > 0, owner↔type) live in **pure validators** (`apps/*/validators.py`,
-  invoked by the service); stateful rules (no-overdraft, currency match, idempotency) in the **service**;
-  FKs use `db_constraint=False`; and the *only* retained DB constraints are the idempotency/dedup
+  invoked by the service); stateful rules (no-overdraft, idempotency) in the **service** (currency match
+  is a synchronous pre-check before enqueue, not re-checked when posting); FKs use `db_constraint=False`;
+  and the *only* retained DB constraints are the idempotency/dedup
   uniques. This
   trades DB-enforced guarantees for write throughput, simpler dumps, and shard-friendliness;
   reconciliation (§9) verifies the money invariants continuously. (Rationale + trade-off in DESIGN §8.)
@@ -191,23 +192,28 @@ The whole money movement for a transfer is **one atomic local DB transaction** (
 
 ```python
 with transaction.atomic():
-    # 1. lock both accounts in a DETERMINISTIC order (ascending account id) → deadlock-safe
-    a, b = AccountX, AccountY  # sorted by id
-    Account.objects.select_for_update().filter(id__in=[a, b]).order_by("id")
+    # 1. lock both accounts in a DETERMINISTIC order: a SEPARATE select_for_update().get()
+    #    per account id, iterated in Python sorted() order — NOT a single ORDER BY query.
+    for aid in sorted([sender_id, receiver_id]):
+        locked[aid] = Account.objects.select_for_update().get(id=aid)
     # 2. re-check under lock: sender ACTIVE and latest balance_after >= amount
     # 3. write debit + credit legs (same transaction_id, with balance_after)
     # 4. set transfers.status + write outbox(TransferCompleted) — SAME txn
 ```
 
-- **Lock ordering is always ascending account id.** Never lock by sender/receiver role (that deadlocks
-  on concurrent A→B / B→A). This is a classic deadlock vector we explicitly design out.
+- **Lock ordering is always ascending account id, via separate per-row locks.** Lock each account with
+  its own `select_for_update().get(id=...)`, iterating a Python `sorted()` list of ids — NOT a single
+  `filter(id__in=[...]).order_by("id") FOR UPDATE` query. Postgres takes row locks during the scan and
+  may apply `ORDER BY` only afterward, so a single ordered query does **not** guarantee lock-acquisition
+  order and can still deadlock on concurrent A→B / B→A. Sorting in Python guarantees every poster
+  acquires locks in the same order. Never lock by sender/receiver role.
 - **Debit and credit are inseparable** — both committed or neither. A failed posting **rolls back**
   cleanly (nothing to compensate).
 - **No-overdraft** is enforced in the posting service INSIDE the lock (re-read latest `balance_after`,
   reject if a USER account would go negative; SYSTEM accounts skip it). There is **no DB CHECK** — DB
   constraints are minimal by design (§4); reconciliation (§9) verifies the invariant.
 - **Zero-sum invariant:** per `transaction_id`, `SUM(credit) == SUM(debit)` — asserted in-lock and verified by reconciliation (§9).
-- **Same-currency only (no FX):** reject (`422 currency_mismatch`) unless `request.currency == sender.currency == receiver.currency`, validated before posting.
+- **Same-currency only (no FX):** a **synchronous pre-check before enqueue** rejects the request unless `request.currency == sender.currency == receiver.currency`. The posting service does **not** re-check currency — it assumes both accounts share one and stamps the debit account's currency onto both legs. (Currently surfaced as `rule_violation`, not a dedicated `currency_mismatch` code.)
 
 ---
 
@@ -342,7 +348,7 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 1. **Never mutate a balance directly.** Money only moves by writing `ledger_entries` (double-entry). Balance is derived from `balance_after`.
 2. **`ledger_entries` is append-only.** Never UPDATE or DELETE a posted entry. Corrections = new compensating entries (REVERSAL). Enforced by service discipline (the posting service only inserts) and, in production, a restricted DB role (REVOKE UPDATE, DELETE) — the thin model carries no guard.
 3. **Debit and credit are one atomic transaction.** Both commit or neither. Per `transaction_id`, debits == credits.
-4. **Always lock accounts in ascending id order** under `select_for_update`. Re-check balance/status *inside* the lock.
+4. **Always lock accounts in ascending id order** — a separate `select_for_update().get()` per id in Python `sorted()` order, never a single `ORDER BY … FOR UPDATE` query (which does not guarantee Postgres lock-acquisition order; see §6). Re-check balance/status *inside* the lock.
 5. **Every state change emits an event** (via the outbox, same txn) — events are the audit trail + the async mechanism. (Single domain: FKs between tables are fine.)
 6. **Every event handler is idempotent** via `inbox_events`. Assume at-least-once delivery; expect duplicates.
 7. **Outbox is written in the same transaction as the state change.** Never publish to the bus directly from request/handler code.
@@ -484,19 +490,20 @@ A single **central DRF exception handler** maps exceptions → this envelope + t
 | code | HTTP | raised by |
 |---|---|---|
 | `bad_request` | 400 | missing `Idempotency-Key`, malformed body |
-| `validation_error` | 422 | serializer/field validation (with `details`) |
-| `unauthorized` | 401 | bad/missing token |
+| `validation_error` | 422 | DRF serializer/field validation, with `details` (from the handler's DRF branch — not the domain validators) |
+| `rule_violation` | 422 | `RuleViolationError` — amount ≤ 0, owner↔type (the shared domain 422; message carries specifics) |
+| `unauthorized` | 401 | bad/missing token (`WWW-Authenticate` header preserved) |
 | `forbidden` | 403 | caller doesn't own the resource |
 | `not_found` | 404 | unknown / inaccessible resource |
-| `invalid_state` | 422 | reverse on a non-`COMPLETED` transfer |
 | `insufficient_funds` | 422 | `InsufficientFundsError` |
-| `account_inactive` | 422 | a frozen / closed account |
-| `currency_mismatch` | 422 | request / account currency mismatch |
-| `rate_limited` | 429 | throttling |
+| `rate_limited` | 429 | throttling (`Retry-After` header preserved) |
 | `internal_error` | 500 | uncaught |
+| `invalid_state` | 422 | *planned* — reverse on a non-`COMPLETED` transfer (today surfaced as `rule_violation`) |
+| `account_inactive` | 422 | *planned* — a frozen / closed account (today `rule_violation`) |
+| `currency_mismatch` | 422 | *planned* — request/account currency mismatch (today `rule_violation`) |
 
-Domain exceptions live in `common/` and are added **as the features that raise them land** (the first
-is `InsufficientFundsError`); authorization and not-found reuse DRF's built-in `PermissionDenied` /
+Domain exceptions live in `common/` and are added **as the features that raise them land** (today:
+`InsufficientFundsError`, `RuleViolationError`); authorization and not-found reuse DRF's built-in `PermissionDenied` /
 `NotFound`. All are mapped to codes/HTTP centrally — so services stay HTTP-free and responses stay
 consistent.
 
