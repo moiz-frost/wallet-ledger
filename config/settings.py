@@ -63,6 +63,7 @@ INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "apps.common.middleware.CorrelationIdMiddleware",  # bind a request id before anything logs
     "whitenoise.middleware.WhiteNoiseMiddleware",  # serve static under gunicorn (no proxy needed)
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -157,13 +158,28 @@ CACHES = {
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "filters": {
+        "correlation_id": {"()": "apps.common.observability.CorrelationIdFilter"},
+    },
+    "formatters": {
+        "structured": {
+            "format": "level=%(levelname)s logger=%(name)s cid=%(correlation_id)s %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["correlation_id"],
+            "formatter": "structured",
+        },
+    },
     "root": {"handlers": ["console"], "level": env("LOG_LEVEL", default="INFO")},
 }
 
 # --- Celery / Redis (async money processing; the DB is the source of truth) ----
 CELERY_BROKER_URL = env("REDIS_URL", default="redis://localhost:6379/0")
 CELERY_TASK_IGNORE_RESULT = True           # no result backend — all state lives in the DB
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False    # keep Django LOGGING (structured + correlation id) in the worker
 CELERY_TASK_ACKS_LATE = True               # ack only after the task returns → redelivery on crash
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1      # one transfer at a time per worker process

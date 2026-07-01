@@ -1,10 +1,13 @@
 """Transfer orchestration: initiate_transfer (sync accept) and process_transfer (worker)."""
 
+import logging
+
 from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
 from apps.common.exceptions import DomainError, InsufficientFundsError
+from apps.common.observability import set_correlation_id
 from apps.events.models import OutboxEvent
 from apps.ledger.models import LedgerEntry
 from apps.ledger.services import post_double_entry
@@ -15,6 +18,8 @@ from apps.transfers.validators import (
     check_currencies_match,
     check_distinct_accounts,
 )
+
+logger = logging.getLogger("wallet.transfers")
 
 
 def _latest_balance(account_id):
@@ -64,12 +69,15 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
     OutboxEvent.objects.create(
         event_type="TransferRequested", aggregate_id=str(transfer.id), payload=_event_payload(transfer),
     )
+    logger.info("transfer accepted transfer_id=%s sender=%s receiver=%s amount=%s",
+                transfer.id, transfer.sender_id, transfer.receiver_id, amount_minor)
     return transfer, True
 
 
 def process_transfer(transfer_id):
     """Worker path — idempotent: exactly-once posting via UNIQUE(reference, direction); failures
     deduped by a compare-and-set on status."""
+    set_correlation_id(str(transfer_id))  # no HTTP request in the worker — key logs by transfer
     transfer = Transfer.objects.get(id=transfer_id)
     if transfer.status in (Transfer.Status.COMPLETED, Transfer.Status.FAILED):
         return transfer  # already finalised → no-op
@@ -96,9 +104,11 @@ def process_transfer(transfer_id):
                 event_type="TransferCompleted", aggregate_id=str(transfer_id),
                 payload=_event_payload(transfer),
             )
+        logger.info("transfer completed transfer_id=%s", transfer_id)
     except IntegrityError:
         # A duplicate delivery already posted this transfer (UNIQUE(reference, direction)) → no-op.
         if LedgerEntry.objects.filter(reference=str(transfer_id)).exists():
+            logger.info("transfer already posted, ignoring duplicate delivery transfer_id=%s", transfer_id)
             return Transfer.objects.get(id=transfer_id)
         raise  # a different integrity error — let it propagate so the task retries
     except DomainError as exc:
@@ -115,4 +125,5 @@ def process_transfer(transfer_id):
                     event_type="TransferFailed", aggregate_id=str(transfer_id),
                     payload=_event_payload(Transfer.objects.get(id=transfer_id)),
                 )
+                logger.warning("transfer failed transfer_id=%s reason=%s", transfer_id, exc.code)
     return Transfer.objects.get(id=transfer_id)

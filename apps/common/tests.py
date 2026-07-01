@@ -92,3 +92,28 @@ def test_renderer_wraps_success_in_data():
 def test_renderer_passes_through_error_envelope():
     err = {"error": {"code": "not_found", "message": "Account not found."}}
     assert _render(err, 404) == err
+
+
+# --- observability: correlation id ---------------------------------------------
+
+@pytest.mark.django_db
+def test_correlation_id_returned_on_response(client):
+    resp = client.get(reverse("common:healthz"))
+    assert resp["X-Request-ID"]
+
+
+@pytest.mark.django_db
+def test_correlation_id_echoes_client_value(client):
+    resp = client.get(reverse("common:healthz"), HTTP_X_REQUEST_ID="cid-from-client")
+    assert resp["X-Request-ID"] == "cid-from-client"
+
+
+def test_correlation_filter_injects_current_id():
+    import logging
+
+    from apps.common.observability import CorrelationIdFilter, set_correlation_id
+
+    set_correlation_id("abc123")
+    record = logging.LogRecord("x", logging.INFO, "f", 1, "msg", None, None)
+    assert CorrelationIdFilter().filter(record) is True
+    assert record.correlation_id == "abc123"
