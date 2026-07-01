@@ -78,6 +78,12 @@ in `DESIGN.md` as extension points, not built.
 | FR9 | Emit domain events (`TransferRequested/Processing/Completed/Failed`, `TopupCompleted`, `TransferReversed`) via a transactional outbox. |
 | FR10 | Recover failures: re-deliver stuck events (sweeper), dead-letter the exhausted ones with an alert, and reconcile ledger integrity on a schedule. |
 
+> **Build status.** FR1–FR6, FR9 (events emitted: `TransferRequested`/`Completed`/`Failed`), and FR10
+> are **implemented**. **FR7 (topup) and FR8 (reverse)** — and the `TransferProcessing` /
+> `TopupCompleted` / `TransferReversed` events — are **designed here (schema + model) but not built** in
+> this iteration (see [DESIGN.md](DESIGN.md) §1 scope + the README Assumptions). `PROCESSING` is a
+> status transition, not an emitted event.
+
 ---
 
 ## 6. Non-functional requirements (quantified)
@@ -107,14 +113,16 @@ lock-ordered transaction**. Full detail (components, schema, event flow, scaling
 
 | # | Given / When / Then | Verifying test |
 |---|---|---|
-| AC1 | Account funded for 1; 20 concurrent transfers → **exactly 1** `COMPLETED`, balance never `< 0` | `test_concurrent_transfers_no_double_spend` |
-| AC2 | Same `Idempotency-Key` sent 5× → **1** transfer, all responses share its id | `test_idempotent_transfer_concurrent` |
-| AC3 | Worker crashes mid-processing → no partial/double posting; transfer recovers | `test_crash_before_post`, `test_crash_after_post_before_ack` |
-| AC4 | Random workload of transfers + failures + a reversal → all G1 invariants hold | `test_global_invariants_after_workload` |
-| AC5 | Transfer exceeds balance → `FAILED(insufficient_funds)`; balances unchanged | `test_insufficient_funds_fails` |
-| AC6 | Reverse a `COMPLETED` transfer → a **separate** `REVERSAL` transfer; original untouched; reverse-twice replays | `test_reversal_is_separate_and_idempotent` |
-| AC7 | Transfer from an account the caller doesn't own → `403`; malformed body → `422` | `test_authz_and_validation` |
-| AC8 | Status endpoint only ever returns the four brief states | `test_status_vocabulary` |
+| AC1 | Account funded for 1; N concurrent transfers → **exactly 1** `COMPLETED`, balance never `< 0` | `test_concurrent_debits_cannot_double_spend`, `test_ledger_stays_consistent_under_concurrent_transfers` |
+| AC2 | Same `Idempotency-Key` sent concurrently → **1** transfer, all responses share its id | `test_concurrent_same_idempotency_key_creates_one_transfer` |
+| AC3 | Worker crashes mid-processing → no partial/double posting; transfer recovers | `test_sweeper_recovers_crashed_processing_transfer`, `test_process_idempotent_on_redelivery` |
+| AC4 | Random workload of concurrent transfers + failures → all G1 invariants hold | `test_ledger_stays_consistent_under_concurrent_transfers` |
+| AC5 | Balance gone by processing time → `FAILED(insufficient_funds)`; balances unchanged | `test_process_marks_failed_when_funds_gone` |
+| AC6 | Reverse a `COMPLETED` transfer → a **separate** `REVERSAL` transfer; original untouched | **designed, not built** (no reverse endpoint/test in this iteration) |
+| AC7 | Transfer from an account the caller doesn't own → `403`; malformed body → `422` | `test_api_cannot_transfer_from_unowned_account`, `test_drf_validation_error_is_422_with_details` |
+| AC8 | Status endpoint only ever returns the four brief states | enforced by the `Transfer.Status` enum (no dedicated test) |
+
+Poison-message and dead-letter handling add: `test_process_transfer_task_dead_letters_poison_message`, `test_relay_dead_letters_after_max_attempts`, `test_replay_dead_events_resets_to_pending`.
 
 ---
 

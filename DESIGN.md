@@ -151,14 +151,14 @@ POST /transfers
 relay (beat)
   └─ publish TransferRequested → enqueue Celery task → outbox 'published'
 worker (consumes TransferRequested) — process_transfer()
-  ├─ inbox(event_id, consumer)                  ← dedup; re-delivery is a no-op
-  ├─ claim PENDING→PROCESSING                   → emit TransferProcessing
+  ├─ claim PENDING→PROCESSING (its own committed step; a status transition, not an event)
   └─ ONE txn: lock sender+receiver (ascending id), re-check balance,
-              write DEBIT + CREDIT (with balance_after),
-              status COMPLETED, emit TransferCompleted, confirm the outbox row
+              write DEBIT + CREDIT (exactly-once via UNIQUE(reference,direction)),
+              status COMPLETED, emit TransferCompleted
                                                  (fail path → FAILED, emit TransferFailed)
 sweeper (beat)
-  └─ re-publish pending / published-unconfirmed-past-TTL; max attempts → 'dead'
+  └─ re-enqueue transfers stuck PENDING/PROCESSING with nothing posted (recovery);
+     relay caps un-publishable outbox events → DEAD
 ```
 
 ```
@@ -167,12 +167,16 @@ sweeper (beat)
                                    └────────── post fails ──────────▶ FAILED
 ```
 
-- **The ack** is an in-DB confirmation: the consumer marks the outbox row `confirmed` in its own
-  transaction. The sweeper re-publishes only *unconfirmed* events, so nothing is lost and nothing is
-  re-sent forever. (`at-least-once` outbox + `at-most-once` inbox = exactly-once *effect*.)
-- **Status is owned by the transfer**; the worker sets it directly and emits the matching event in the
-  **same transaction**, so state and event never diverge. The status API returns exactly the brief's
-  four values.
+- **Fire-and-forget relay (as built):** the relay marks the `TransferRequested` row `PUBLISHED` once the
+  worker task is enqueued — there is **no** consumer-ack / `confirmed` status. Exactly-once *effect*
+  comes from **ledger-level idempotency** (`UNIQUE(reference, direction)`): a redelivered job's insert is
+  a no-op. The **inbox** (`(event_id, consumer)`, at-most-once) is scaffolding for *future* downstream
+  consumers (notifications/reporting) and is **not** used by the transfer worker. (A full consumer-ack
+  lifecycle — `confirmed` status + re-publish-unconfirmed — is the natural next step, not built here.)
+- **Status is owned by the transfer**; the worker sets it directly and emits `TransferCompleted`/
+  `TransferFailed` in the **same transaction**, so state and event never diverge. `PROCESSING` is a
+  status transition (observable on the transfer row), not a separate emitted event. The status API
+  returns exactly the brief's four values.
 - **Reversal** is a separate movement: `POST /transfers/{id}/reverse` creates a new `transfers` row
   (`kind=REVERSAL`, `reverses_transfer_id` → the original) and posts a compensating ledger movement
   (legs swapped), emitting `TransferReversed`. The original transfer is untouched.
@@ -189,18 +193,20 @@ half-done work.
 | Scenario | Committed? | Resolution | Compensation? |
 |---|---|---|---|
 | Insufficient funds / frozen / unknown account | no (rollback) | worker emits `TransferFailed` → `FAILED` | No |
-| **Worker crashes mid-processing** | no (rollback) | request re-delivered; reprocessed safely (inbox dedups) | No |
-| Stuck `PENDING` (crash before publish) | transfer row only | sweeper publishes the outbox row | No |
-| Stuck `PROCESSING` (ack lost) | maybe | sweeper re-publishes; inbox prevents a double-post | No |
+| **Worker crashes mid-processing** | no (rollback) | task re-delivered; reprocessed safely (ledger `UNIQUE(reference,direction)` dedups) | No |
+| Stuck `PENDING` (crash before publish) | transfer row only | sweeper re-enqueues the transfer | No |
+| Stuck `PROCESSING` (crash after claim) | no (rollback) | sweeper re-enqueues; ledger uniqueness prevents a double-post | No |
 | Outbox event won't publish (repeated failure) | nothing financial | relay caps at `OUTBOX_MAX_ATTEMPTS` → `DEAD` → alert → manual replay | No |
 | **Poison worker task** (repeated unexpected error) | no (rollback each try) | bounded retry (≤5, backoff) → terminal `FAILED(processing_error)` | No |
 | Completed transfer must be undone (fraud/refund) | money moved | a separate `REVERSAL` transfer | **Yes** |
 
 **Recovery strategy:**
 
-- **Sweeper** (Celery beat) operates on `outbox_events`: re-publishes `pending` and
-  `published`-but-unconfirmed-past-TTL rows with exponential backoff; convergence is automatic because
-  the inbox makes re-sends safe. After `max_attempts` → `dead`.
+- **Sweeper** (`sweep_stuck_transfers`, Celery beat) operates on the **`transfers`** table: re-enqueues
+  transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold
+  (worker-crash / lost-task backstop). Convergence is automatic because `process_transfer` is idempotent
+  (ledger `UNIQUE(reference, direction)`). (A separate outbox dead-letter — next bullet — caps events
+  the relay can't publish.)
 - **Dead-letter (implemented):** the relay caps retries at `OUTBOX_MAX_ATTEMPTS` (default 10) → marks
   the event `DEAD`, logs an alert, and stops retrying; `manage.py replay_dead_events` (or the admin
   "replay" action) returns them to `PENDING`. Separately, the worker task retries an unexpected error up
@@ -213,7 +219,7 @@ half-done work.
   alert + report; **never auto-mutates**.
 
 **Correctness guarantees:** no partial updates (atomic txn); no double-spend (lock + re-check at
-posting); no lost or double-applied transfer (outbox + inbox); no negative USER balance (in-lock service
+posting); no lost or double-applied transfer (outbox + ledger `UNIQUE(reference,direction)`); no negative USER balance (in-lock service
 check + reconciliation); deadlock-free under concurrent `A→B`/`B→A` — both rows are locked by separate
 `select_for_update().get()` calls in Python `sorted(id)` order, so every poster acquires locks in the
 same order (a single ordered `FOR UPDATE` query would not guarantee this in Postgres).

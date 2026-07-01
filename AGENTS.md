@@ -142,13 +142,13 @@ One schema; tables may FK each other freely. Grouped by concern below.
 | column | type | notes |
 |---|---|---|
 | `id` | UUID PK | **this is the `event_id`** delivered to consumers |
-| `event_type` | string | `TransferRequested`, `TransferProcessing`, `TransferCompleted`, `TransferFailed`, … |
+| `event_type` | string | `TransferRequested`, `TransferCompleted`, `TransferFailed` (PROCESSING is a status transition, not an emitted event) |
 | `aggregate_id` | string | domain id (e.g. `transfer_id`) |
 | `payload` | jsonb | event body |
-| `status` | enum | `pending → published → confirmed → dead` |
+| `status` | enum | `PENDING → PUBLISHED`; `DEAD` after `OUTBOX_MAX_ATTEMPTS` failed publishes |
 | `attempts` | int | for backoff + give-up |
-| `next_attempt_at` | timestamptz | sweeper schedule |
-| `created_at`, `published_at`, `confirmed_at` | timestamptz | |
+| `available_at` | timestamptz | relay backoff schedule |
+| `created_at`, `published_at` | timestamptz | |
 
 **`inbox_events`** — events a consumer has processed (dedup **and** the ack record)
 | column | type | notes |
@@ -165,14 +165,14 @@ arithmetic on balances. Currency is a separate `char(3)`.
 
 ## 5. Idempotency — three layers, three boundaries
 
-Duplicates can enter at three places; each has its own guard. The keys are **different values at
-different layers** — and **none involve `direction`** (debit + credit are one atomic unit, deduped together).
+Duplicates can enter at three places; each has its own guard, with **different keys at different
+boundaries**.
 
 | # | Boundary | Guards against | Mechanism |
 |---|---|---|---|
-| 1 | Client → API | client retries the request | `transfers.idempotency_key` (client UUID) + `UNIQUE(sender, idempotency_key)` |
-| 2 | Bus → consumer | re-publish / redelivery | `inbox_events` `UNIQUE(event_id, consumer)` |
-| 3 | Consumer → transfers | bug / race | the posting is one atomic txn; optional service check on `reference` |
+| 1 | Client → API | client retries the request | `transfers.idempotency_key` (client UUID) + `UNIQUE(sender, idempotency_key)` → replay |
+| 2 | Redelivered worker job → ledger | crash-redelivery / double enqueue | `UNIQUE(reference, direction)` on `ledger_entries` → **exactly-once posting** (a duplicate insert raises `IntegrityError` → no-op). *This is what the transfer worker actually uses.* |
+| 3 | Bus → future downstream consumer | re-publish / fan-out | `inbox_events` `UNIQUE(event_id, consumer)` — **scaffolding**, not used by the transfer worker |
 
 - **The client generates the idempotency key** (a UUID) and sends it in the **`Idempotency-Key` header**
   (the single source of truth); the view stores it into `transfers.idempotency_key`. The server never
@@ -181,7 +181,9 @@ different layers** — and **none involve `direction`** (debit + credit are one 
 - **Duplicate key → replay, not conflict:** on the unique violation, return the **existing** transfer's
   current state (idempotent replay, `200`). We do **not** compare bodies or return `409`; a key reused
   for a different operation simply replays the original — so clients must use a fresh key per transfer.
-- **Outbox = at-least-once** (it deliberately re-sends). **Inbox = at-most-once.** Together = exactly-once *effect*.
+- **Outbox = at-least-once** delivery; the ledger `UNIQUE(reference, direction)` makes the *posting*
+  exactly-once, so the net effect is exactly-once. (The inbox provides at-most-once for *future*
+  consumers; it is not on the transfer path today.)
 
 ---
 
@@ -224,29 +226,36 @@ with transaction.atomic():
   "aggregate_id": "<transfer uuidv7>", "payload": { ... } }
 ```
 
-**Lifecycle:**
+> **⚠️ Target design vs. what's built.** The lifecycle below is the *full* outbox-with-consumer-ack
+> model. **What actually ships is in "As implemented" below** and differs deliberately: the relay is
+> **fire-and-forget** (marks `PUBLISHED` on enqueue — there is **no `confirmed` status / consumer ack**),
+> recovery is the **transfers-table sweeper** (not an outbox re-publisher), exactly-once comes from the
+> **ledger `UNIQUE(reference, direction)`**, the **inbox is unused scaffolding**, and only
+> `TransferRequested`/`Completed`/`Failed` are emitted (no `TransferProcessing`; topup/reverse not built).
+
+**Lifecycle (target design):**
 ```
 1. Producer:  domain change + outbox row (pending)             ── one DB txn
-2. Relay:     pending rows → enqueue Celery task → 'published'  (django-celery-beat)
+2. Relay:     pending rows → enqueue Celery task → 'published'
 3. Consumer:  inbox(event_id, consumer) + side-effect
               + mark the outbox row 'confirmed'                 ── one DB txn   ← the ACK
               (re-delivery → inbox PK violation → no-op)
 4. Sweeper:   re-publish pending OR published-unconfirmed-past-TTL; max attempts → 'dead'
 ```
 
-**The ack (single-domain form):** the consumer confirms the event **in-DB** — it marks the outbox row
-`confirmed` (by `event_id`) inside its own processing transaction. No reverse message needed. This is
-what lets the sweeper re-publish only *unconfirmed* events and skip confirmed ones — so nothing is lost
-and nothing is re-sent forever.
+**The ack (target design, not yet built):** in the full model the consumer would confirm the event
+in-DB — marking the outbox row `confirmed` inside its own processing transaction — so the sweeper
+re-publishes only *unconfirmed* events. **As built there is no `confirmed` status**; the transfer path
+instead relies on ledger-level idempotency, and the transfers-table sweeper handles recovery.
 
-**Event types (named per the brief):** `TransferRequested` → `TransferProcessing` →
-`TransferCompleted` / `TransferFailed`; plus `TopupCompleted` (topup) and `TransferReversed` (reversal).
-All emitted via the outbox in the same txn as the corresponding state change.
+**Event types:** *emitted today* — `TransferRequested` → `TransferCompleted` / `TransferFailed` (each in
+the same txn as the status change). *Designed, not built* — `TransferProcessing` (PROCESSING is only a
+status transition), plus `TopupCompleted` and `TransferReversed`.
 
 **The transfer flow concretely:** `POST /transfers` writes `TransferRequested`; the relay enqueues it;
-its consumer side-effect is `process_transfer(transfer_id)`, which claims `PROCESSING` (emitting
-`TransferProcessing`), posts the double-entry, and emits `TransferCompleted` or `TransferFailed` — each
-in the same txn as the status change.
+the worker runs `process_transfer(transfer_id)`, which claims `PROCESSING` (a status transition), posts
+the double-entry, and emits `TransferCompleted` or `TransferFailed` — each in the same txn as the status
+change.
 
 (On the wire, the envelope's `type` / `occurred_at` / `event_id` are the serialized forms of the
 `outbox_events` columns `event_type` / `created_at` / `id`.)
@@ -325,20 +334,22 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 | Scenario | Committed? | Resolution | Compensation? |
 |---|---|---|---|
 | Insufficient funds / frozen / unknown account | no (rollback) | worker emits `TransferFailed` → `FAILED` | No |
-| Ledger crashes mid-posting | no (rollback) | re-delivered later, reprocessed safely | No |
-| Stuck `PENDING` (crash before publish) | transfer row only | sweeper publishes the outbox row | No |
-| Stuck `PROCESSING` (ack lost) | maybe | sweeper re-publishes; inbox dedups | No |
-| Event exhausts retries | nothing financial | `dead` → DLQ + alert → manual replay | No |
-| **Completed transfer must be undone** (fraud/refund) | money moved | **post a REVERSAL** | **YES** |
+| Ledger crashes mid-posting | no (rollback) | re-delivered later, reprocessed safely (ledger `UNIQUE(reference,direction)`) | No |
+| Stuck `PENDING` (crash before publish) | transfer row only | sweeper re-enqueues the transfer | No |
+| Stuck `PROCESSING` (crash after claim) | no (rollback) | sweeper re-enqueues; ledger uniqueness prevents a double-post | No |
+| Outbox event won't publish | nothing financial | relay caps at `OUTBOX_MAX_ATTEMPTS` → `DEAD` → alert → replay | No |
+| Poison worker task (repeated infra error) | no (rollback each try) | retry ≤5× → terminal `FAILED(processing_error)` | No |
+| **Completed transfer must be undone** (fraud/refund) | money moved | **post a REVERSAL** (designed, not built) | **YES** |
 
-- **Sweeper** (django-celery-beat) operates on `outbox_events` (not `transfers`):
-  re-publishes `pending` and `published`-unconfirmed-past-TTL rows with exponential backoff
-  (`attempts`, `next_attempt_at`); convergence is automatic because the inbox makes re-sends safe.
-  Plus an alarm query: any transfer in `PENDING`/`PROCESSING` past a threshold → metric/alert.
-- **Dead-letter:** after `max_attempts` → `status='dead'`, stop retrying, **alert**, support manual
-  inspect + replay. A financial event ends in a business outcome (`COMPLETED`/`FAILED`) or `dead` —
-  **never silently dropped.** (Insufficient funds is a business success that emits `TransferFailed`,
-  not a dead-letter.)
+- **Sweeper (as built)** — `sweep_stuck_transfers` operates on the **`transfers`** table: re-enqueues
+  transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold;
+  convergence is automatic because `process_transfer` is idempotent (ledger `UNIQUE(reference,
+  direction)`). (The outbox-re-publishing sweeper in §7's *target design* is not built.)
+- **Dead-letter (as built):** the relay caps at `OUTBOX_MAX_ATTEMPTS` → `status='DEAD'`, alerts, and
+  stops retrying (`manage.py replay_dead_events` / admin action to requeue); the worker retries an
+  unexpected error ≤5× then dead-letters the transfer to `FAILED(processing_error)`. A financial event
+  ends `COMPLETED`/`FAILED` or `DEAD` — **never silently dropped.** (Insufficient funds is a business
+  success that emits `TransferFailed`, not a dead-letter.)
 - **Reversal (the only true compensation):** triggered deliberately (admin / dispute / fraud / refund).
   It creates a **separate `transfers` row** (`kind=REVERSAL`, `reverses_transfer_id` → the original) and
   posts its own compensating ledger movement (new `transaction_id`, legs swapped: debit the original
@@ -523,8 +534,8 @@ key **replays the original** (`200`), not an error.
 Business logic lives in **service functions/objects**, never in views or serializers:
 - `accounts/services.py` — `create_account()`, `get_balance()`
 - `ledger/services.py` — `post_double_entry(reference, kind, legs)` (the atomic, locked posting)
-- `transfers/services.py` — `initiate_transfer(...)`, `process_transfer(transfer_id)`, `reverse_transfer(...)`
-- `events/` — `emit(event_type, aggregate_id, payload)`, relay, sweeper, `mark_confirmed()`
+- `transfers/services.py` — `initiate_transfer(...)`, `process_transfer(transfer_id)`, `dead_letter_transfer(...)` (`reverse_transfer` designed, not built)
+- `events/tasks.py` — `relay_outbox` (publish + dead-letter); `transfers/tasks.py` — `sweep_stuck_transfers`; `ledger/reconciliation.py` — `reconcile`
 
 Rules:
 - **Thin views:** a DRF view only (1) validates input via a serializer, (2) calls one service function, (3) serializes the result into the standard envelope.
@@ -573,19 +584,18 @@ tests must use a real DB transaction** (`transactional_db` / `TransactionTestCas
 | **Balance invariant** | after random transfers, every account `balance == SUM(credits) − SUM(debits)` |
 | **Reconciliation** | system-wide `SUM(all balances) == 0`; per-`transaction_id` zero-sum; discrepancy → alert, no auto-mutate |
 | **Idempotency (API)** | same key twice (sequential **and** concurrent) → exactly one transfer; duplicate key → **replays** the original (`200`), never a 2nd |
-| **Idempotency (events)** | redelivered event → inbox dedups → side-effect applied once |
+| **Idempotency (worker)** | redelivered job → ledger `UNIQUE(reference,direction)` → posted once |
 | **Concurrency / no double-spend** | N concurrent transfers, funds for 1 → exactly one `COMPLETED`, rest `FAILED`, balance never negative |
-| **Deadlock safety** | concurrent A→B and B→A do not deadlock (deterministic lock order) |
-| **Crash recovery** | transfer stuck `PROCESSING` → sweeper recovers; `pending`/unconfirmed outbox → relay/sweeper re-publishes; re-delivery safe |
-| **Failure paths** | insufficient → `FAILED(insufficient_funds)`; frozen/unknown → fail; exhausted retries → `dead` + alert |
-| **Reversal** | creates a separate `REVERSAL` transfer row + compensating entries; original stays `COMPLETED` & untouched; reverse-twice → `UNIQUE(reverses_transfer_id)` → replays; clawback per policy |
+| **Crash recovery** | transfer stuck `PROCESSING` → transfers-table sweeper re-enqueues; re-delivery safe (ledger idempotency) |
+| **Dead-letter** | outbox un-publishable → `DEAD` after cap + replay; poison worker task → terminal `FAILED(processing_error)` |
+| **Failure paths** | insufficient → `FAILED(insufficient_funds)`; frozen/unknown → fail |
 | **API contract** | status codes + envelope shape; `401`/`403`/`404`/`422` per §14/§15 |
 
-### Brief constraints → concrete tests
-The brief's "Constraints (Designed to Test You)" each map to a named test (use real threads + `transactional_db`):
-- **Concurrent requests** — `test_concurrent_transfers_no_double_spend`: 20 threads POST a 100 transfer from an account funded for exactly 100 → exactly **one** `COMPLETED`, the rest `FAILED(insufficient_funds)`, final balance `0`, never negative. `test_no_deadlock_AB_BA`: concurrent A→B and B→A both complete (deterministic ascending-id lock order).
-- **Duplicate requests** — `test_idempotent_transfer_concurrent`: the same `Idempotency-Key` POSTed 5× concurrently → exactly **one** `transfers` row; all 5 responses carry the same `transfer_id`. `test_event_redelivery_once`: the same `TransferRequested` delivered twice → inbox dedups → ledger posted **once**.
-- **Worker fails mid-processing** — `test_crash_before_post`: worker claims `PROCESSING` then raises before posting → txn rolls back (no partial entries); the sweeper re-enqueues → exactly one posting. `test_crash_after_post_before_ack`: worker posts then dies before confirming → re-delivery hits the inbox → **no double-post**, ends `COMPLETED`.
+### Brief constraints → concrete tests (actual test names)
+The brief's "Constraints (Designed to Test You)" map to real tests (concurrency tests use threads + `transactional_db`):
+- **Concurrent requests** — `test_concurrent_debits_cannot_double_spend` + `test_ledger_stays_consistent_under_concurrent_transfers`: an account funded for one → exactly **one** `COMPLETED`, the rest `FAILED`, never negative.
+- **Duplicate requests** — `test_concurrent_same_idempotency_key_creates_one_transfer`: the same `Idempotency-Key` concurrently → exactly **one** `transfers` row. `test_process_idempotent_on_redelivery` / `test_concurrent_double_process_posts_once`: a redelivered job posts to the ledger **once** (`UNIQUE(reference,direction)`).
+- **Worker fails mid-processing** — `test_sweeper_recovers_crashed_processing_transfer`: a transfer stuck `PROCESSING` is re-enqueued and driven to `COMPLETED`; `test_process_transfer_task_dead_letters_poison_message`: a never-clearing error → terminal `FAILED(processing_error)`.
 - **System remains consistent** — `test_ledger_stays_consistent_under_concurrent_transfers`: run a randomized mix of concurrent transfers (some fail), then assert `reconcile()` finds no violations (per-account balance consistency, per-`transaction_id` zero-sum, system-wide credits == debits, no negative USER) and money is conserved. (The reconciliation invariant as a property test — the strongest single proof of correctness.)
 
 Coverage focus is the **money-movement core**, not framework glue. The headline test — *N threads, one
@@ -610,7 +620,7 @@ account, funds for exactly one transfer* — is the single most important proof 
   - **Hot-account contention:** a few very active accounts serialize on row locks. Keep txns short;
     the SYSTEM clearing account is a topup hotspot → split into multiple clearing sub-accounts.
   - **Partition the append-only tables:** `ledger_entries` grows unbounded → partition by time
-    (monthly) or account range, archive cold partitions; prune/archive confirmed `outbox_events` and
+    (monthly) or account range, archive cold partitions; archive published `outbox_events` and
     processed `inbox_events` to cold storage (the audit log can live in a warehouse).
   - **Shard by account** when one primary isn't enough: an account's data + its transfers live on one
     shard. The event-driven design + no cross-account joins make this feasible; cross-shard transfers
