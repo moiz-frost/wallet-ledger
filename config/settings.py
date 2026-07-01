@@ -157,3 +157,15 @@ LOGGING = {
     "handlers": {"console": {"class": "logging.StreamHandler"}},
     "root": {"handlers": ["console"], "level": env("LOG_LEVEL", default="INFO")},
 }
+
+# --- Celery / Redis (async money processing; the DB is the source of truth) ----
+CELERY_BROKER_URL = env("REDIS_URL", default="redis://localhost:6379/0")
+CELERY_TASK_IGNORE_RESULT = True           # no result backend — all state lives in the DB
+CELERY_TASK_ACKS_LATE = True               # ack only after the task returns → redelivery on crash
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1      # one money task at a time per worker process
+CELERY_TASK_DEFAULT_QUEUE = "default"
+CELERY_TASK_ROUTES = {"apps.transfers.tasks.process_transfer_task": {"queue": "money"}}
+CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 3600}  # unacked-task redelivery window
+CELERY_TIMEZONE = "UTC"
+# CELERY_BEAT_SCHEDULE (outbox relay + stuck-transfer sweeper) is added with those tasks.
