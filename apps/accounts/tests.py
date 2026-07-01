@@ -1,9 +1,13 @@
 import pytest
+from django.contrib.auth import get_user_model
+from rest_framework.test import APIClient
 
 from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
 from apps.accounts.validators import check_owner_matches_type
 from apps.common.exceptions import RuleViolationError
+from apps.ledger.models import LedgerEntry
+from apps.ledger.services import post_double_entry
 
 
 # --- model: structure only (thin, no self-validation) --------------------------
@@ -43,3 +47,50 @@ def test_valid_owner_type_pairings_pass():
 
 # Note: unique account_id and currency match are enforced in the accounts/transfer services
 # (uniqueness can't be model-safe under concurrency; currency match is cross-model) — see DESIGN.md §8.
+
+
+# --- API: balance + ledger -----------------------------------------------------
+
+@pytest.fixture
+def api_client():
+    client = APIClient()
+    client.force_authenticate(user=get_user_model().objects.create(username="acctester"))
+    return client
+
+
+def _fund(account, amount):
+    system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=account, amount_minor=amount)
+
+
+@pytest.mark.django_db
+def test_api_account_balance(api_client):
+    user = AccountFactory(account_id="alice")
+    _fund(user, 500)
+    resp = api_client.get("/api/v1/accounts/alice/balance/")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["account_id"] == "alice"
+    assert data["balance_minor"] == 500
+    assert data["currency"] == "AED"
+
+
+@pytest.mark.django_db
+def test_api_account_ledger(api_client):
+    user = AccountFactory(account_id="bob")
+    _fund(user, 500)
+    resp = api_client.get("/api/v1/accounts/bob/ledger/")
+    assert resp.status_code == 200
+    rows = resp.json()["data"]
+    assert len(rows) == 1
+    assert rows[0]["direction"] == "CREDIT"
+    assert rows[0]["balance_after"] == 500
+    assert rows[0]["reference"] == "tp"
+
+
+@pytest.mark.django_db
+def test_api_account_not_found_404(api_client):
+    resp = api_client.get("/api/v1/accounts/nope/balance/")
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "not_found"

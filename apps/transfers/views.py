@@ -1,3 +1,45 @@
-from django.shortcuts import render
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import NotFound, ParseError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 
-# Create your views here.
+from apps.accounts.models import Account
+from apps.transfers.models import Transfer
+from apps.transfers.serializers import TransferCreateSerializer, TransferSerializer
+from apps.transfers.services import initiate_transfer
+
+
+def _account_or_404(account_id):
+    account = Account.objects.filter(account_id=account_id).first()
+    if account is None:
+        raise NotFound(f"Account {account_id} not found.")
+    return account
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def create_transfer(request):
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if not idempotency_key:
+        raise ParseError("Idempotency-Key header is required.")  # → 400 bad_request
+    serializer = TransferCreateSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)  # → 422 validation_error
+    data = serializer.validated_data
+    sender = _account_or_404(data["sender_account_id"])
+    receiver = _account_or_404(data["receiver_account_id"])
+    transfer, created = initiate_transfer(
+        sender=sender, receiver=receiver, amount_minor=data["amount_minor"],
+        currency=data["currency"], idempotency_key=idempotency_key,
+    )
+    body = {"transfer_id": str(transfer.id), "status": transfer.status}
+    return Response(body, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def transfer_detail(request, id):
+    transfer = Transfer.objects.filter(id=id).first()
+    if transfer is None:
+        raise NotFound("Transfer not found.")
+    return Response(TransferSerializer(transfer).data)

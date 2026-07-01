@@ -3,8 +3,10 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
@@ -239,3 +241,75 @@ def test_end_to_end_initiate_relay_process(celery_eager):
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.COMPLETED
     assert _balance(sender) == 700 and _balance(receiver) == 300
+
+
+# --- API: POST /transfers, GET /transfers/{id} ---------------------------------
+
+@pytest.fixture
+def api_client():
+    client = APIClient()
+    client.force_authenticate(user=get_user_model().objects.create(username="apitester"))
+    return client
+
+
+def _post_body(sender, receiver, amount=300):
+    return {"sender_account_id": sender.account_id, "receiver_account_id": receiver.account_id,
+            "amount_minor": amount, "currency": "AED"}
+
+
+@pytest.mark.django_db
+def test_api_post_transfer_returns_202(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver),
+                           format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    assert resp.status_code == 202
+    assert resp.json()["data"]["status"] == "PENDING"
+
+
+@pytest.mark.django_db
+def test_api_post_transfer_missing_idempotency_key_400(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver), format="json")
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "bad_request"
+
+
+@pytest.mark.django_db
+def test_api_post_transfer_duplicate_key_replays_200(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    body = _post_body(sender, receiver)
+    r1 = api_client.post("/api/v1/transfers/", body, format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    r2 = api_client.post("/api/v1/transfers/", body, format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    assert r1.status_code == 202 and r2.status_code == 200
+    assert r1.json()["data"]["transfer_id"] == r2.json()["data"]["transfer_id"]
+    assert Transfer.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_api_post_transfer_insufficient_422(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
+    resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
+                           format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "insufficient_funds"
+
+
+@pytest.mark.django_db
+def test_api_get_transfer_detail(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    resp = api_client.get(f"/api/v1/transfers/{transfer.id}/")
+    assert resp.status_code == 200
+    assert resp.json()["data"]["transfer_id"] == str(transfer.id)
+
+
+@pytest.mark.django_db
+def test_api_requires_authentication():
+    resp = APIClient().post("/api/v1/transfers/", {}, format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "unauthorized"
