@@ -89,9 +89,10 @@ and reusable by the worker.
   (`DEBIT`/`CREDIT`), `amount_minor`, `balance_after`, `currency`, `created_at`. Append-only is enforced
   by service discipline (insert-only) and a restricted prod DB role (REVOKE UPDATE, DELETE), not by the
   (thin) model.
-- **`transfers`** — the saga/job record: `id`, `transfer_id`, `idempotency_key`, sender/receiver FKs,
-  `amount_minor`, `currency`, `status` (`PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `failure_reason`,
-  `ledger_transaction_id`, `kind` (`TRANSFER`/`REVERSAL`), `reverses_transfer_id`, timestamps.
+- **`transfers`** — the saga/job record: `id` (UUIDv7 — doubles as the public id + ledger `reference`),
+  `idempotency_key`, sender/receiver FKs, `amount_minor`, `currency`, `status`
+  (`PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `failure_reason`, `attempts`, `ledger_transaction_id`,
+  `kind` (`TRANSFER`/`REVERSAL`), `reverses_transfer_id`, timestamps.
 - **`outbox_events`** — `id` (event id), `event_type`, `aggregate_id`, `payload`, `status`
   (`pending→published→confirmed→dead`), `attempts`, `next_attempt_at`, timestamps. **Append-only —
   also the durable audit log.**

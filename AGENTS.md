@@ -119,8 +119,7 @@ One schema; tables may FK each other freely. Grouped by concern below.
 **`transfers`** — the saga / job record (FK to `accounts` — single domain)
 | column | type | notes |
 |---|---|---|
-| `id` | UUID PK | |
-| `transfer_id` | string (indexed) | public id, `txf_…`; uniqueness enforced in app |
+| `id` | UUIDv7 PK | public id; doubles as the ledger `reference`; time-ordered so index inserts stay sequential |
 | `idempotency_key` | string, **required** | from the `Idempotency-Key` **header**; reused on retries |
 | `sender_account_id` | FK → `accounts` (`db_constraint=False`) | |
 | `receiver_account_id` | FK → `accounts` (`db_constraint=False`) | |
