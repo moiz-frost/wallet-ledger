@@ -333,6 +333,21 @@ def test_api_requires_authentication():
     assert resp.json()["error"]["code"] == "unauthorized"
 
 
+@pytest.mark.django_db
+def test_api_transfers_rate_limited(api_client, api_user, monkeypatch):
+    from apps.common.throttling import TransfersRateThrottle
+    monkeypatch.setattr(TransfersRateThrottle, "rate", "1/min", raising=False)
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
+    _fund(sender, 10000)
+    r1 = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
+                         format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    r2 = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
+                         format="json", HTTP_IDEMPOTENCY_KEY="k2")
+    assert r1.status_code == 202
+    assert r2.status_code == 429
+    assert r2.json()["error"]["code"] == "rate_limited"
+
+
 # --- concurrency: the same transfer delivered to two workers at once -----------
 
 @pytest.mark.django_db(transaction=True)

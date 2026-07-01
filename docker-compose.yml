@@ -9,6 +9,7 @@ x-app: &app
     ALLOWED_HOSTS: "localhost,127.0.0.1"
     DATABASE_URL: postgres://wallet:wallet@db:5432/wallet_ledger
     REDIS_URL: redis://redis:6379/0
+    CACHE_URL: redis://redis:6379/1
   volumes:
     - .:/app
   depends_on:

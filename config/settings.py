@@ -142,6 +142,15 @@ REST_FRAMEWORK = {
     # Standard {data}/{error} envelope: success wrapped by the renderer above,
     # errors shaped by this handler (AGENTS.md §15).
     "EXCEPTION_HANDLER": "apps.common.exceptions.exception_handler",
+    "DEFAULT_THROTTLE_RATES": {"transfers": env("TRANSFERS_THROTTLE_RATE", default="60/min")},
+}
+
+# --- Cache (rate-limit state; a separate Redis DB from the Celery broker) ------
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": env("CACHE_URL", default="redis://localhost:6379/1"),
+    }
 }
 
 # --- Logging (structured logging is a planned build task; basic console for now)

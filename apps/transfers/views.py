@@ -1,10 +1,11 @@
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.accounts.models import Account
+from apps.common.throttling import TransfersRateThrottle
 from apps.transfers.models import Transfer
 from apps.transfers.serializers import TransferCreateSerializer, TransferSerializer
 from apps.transfers.services import initiate_transfer
@@ -19,6 +20,7 @@ def _account_or_404(account_id):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([TransfersRateThrottle])
 def create_transfer(request):
     idempotency_key = request.headers.get("Idempotency-Key")
     if not idempotency_key:
