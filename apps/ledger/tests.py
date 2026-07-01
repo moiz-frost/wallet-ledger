@@ -4,6 +4,7 @@ import pytest
 from django.db import connection
 
 from apps.accounts.factories import AccountFactory
+from apps.accounts.models import Account
 from apps.common.exceptions import InsufficientFundsError, RuleViolationError
 from apps.ledger.factories import LedgerEntryFactory
 from apps.ledger.models import LedgerEntry
@@ -158,6 +159,22 @@ def test_same_account_rejected():
     with pytest.raises(RuleViolationError):
         post_double_entry(reference="txf_5", kind=LedgerEntry.Kind.TRANSFER,
                           debit_account=account, credit_account=account, amount_minor=100)
+
+
+@pytest.mark.django_db
+def test_require_active_rejects_non_active_account():
+    system = AccountFactory(system=True, account_id="clearing")
+    frozen = AccountFactory(status=Account.Status.FROZEN)
+    # Admin topup (require_active=False) into a frozen account is allowed.
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=frozen, amount_minor=100)
+    assert _balance(frozen) == 100
+    # A transfer leg (require_active=True) touching a non-ACTIVE account is rejected under the lock.
+    receiver = AccountFactory()
+    with pytest.raises(RuleViolationError):
+        post_double_entry(reference="txf", kind=LedgerEntry.Kind.TRANSFER,
+                          debit_account=frozen, credit_account=receiver, amount_minor=50,
+                          require_active=True)
 
 
 # --- concurrency: the select_for_update lock must prevent double-spend ----------

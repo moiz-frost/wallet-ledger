@@ -3,14 +3,29 @@ from django.db import IntegrityError, transaction
 
 from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
-from apps.common.exceptions import RuleViolationError
+from apps.common.exceptions import InsufficientFundsError, RuleViolationError
+from apps.events.models import OutboxEvent
+from apps.ledger.models import LedgerEntry
+from apps.ledger.services import post_double_entry
 from apps.transfers.factories import TransferFactory
 from apps.transfers.models import Transfer
+from apps.transfers.services import initiate_transfer, process_transfer
 from apps.transfers.validators import (
     check_accounts_active,
     check_currencies_match,
     check_distinct_accounts,
 )
+
+
+def _balance(account):
+    last = LedgerEntry.objects.filter(account=account).order_by("-id").first()
+    return last.balance_after if last else 0
+
+
+def _fund(account, amount):
+    system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=account, amount_minor=amount)
 
 
 # --- model: structure + defaults ------------------------------------------------
@@ -72,3 +87,98 @@ def test_accounts_must_be_active():
     with pytest.raises(RuleViolationError):
         check_accounts_active(Account.Status.ACTIVE, Account.Status.CLOSED)
     check_accounts_active(Account.Status.ACTIVE, Account.Status.ACTIVE)  # ok
+
+
+# --- transfer service: initiate ------------------------------------------------
+
+@pytest.mark.django_db
+def test_initiate_creates_pending_and_outbox():
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, created = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                          currency="AED", idempotency_key="k1")
+    assert created is True
+    assert transfer.status == Transfer.Status.PENDING
+    assert OutboxEvent.objects.filter(event_type="TransferRequested",
+                                      aggregate_id=str(transfer.id)).count() == 1
+
+
+@pytest.mark.django_db
+def test_initiate_duplicate_key_replays():
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    t1, c1 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                               currency="AED", idempotency_key="k1")
+    t2, c2 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                               currency="AED", idempotency_key="k1")
+    assert c1 is True and c2 is False and t1.id == t2.id
+    assert Transfer.objects.count() == 1
+    assert OutboxEvent.objects.filter(event_type="TransferRequested").count() == 1
+
+
+@pytest.mark.django_db
+def test_initiate_insufficient_balance_fails_fast():
+    sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
+    with pytest.raises(InsufficientFundsError):
+        initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
+                          currency="AED", idempotency_key="k1")
+    assert Transfer.objects.count() == 0
+
+
+# --- transfer service: process -------------------------------------------------
+
+@pytest.mark.django_db
+def test_process_completes_and_moves_balance():
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    process_transfer(transfer.id)
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.COMPLETED
+    assert transfer.ledger_transaction_id is not None
+    assert _balance(sender) == 700 and _balance(receiver) == 300
+    assert OutboxEvent.objects.filter(event_type="TransferCompleted",
+                                      aggregate_id=str(transfer.id)).count() == 1
+
+
+@pytest.mark.django_db
+def test_process_idempotent_on_redelivery():
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    process_transfer(transfer.id)
+    process_transfer(transfer.id)  # redelivery → no double-post
+    assert _balance(sender) == 700
+    assert LedgerEntry.objects.filter(reference=str(transfer.id)).count() == 2  # one debit + one credit
+    assert OutboxEvent.objects.filter(event_type="TransferCompleted").count() == 1
+
+
+@pytest.mark.django_db
+def test_process_marks_failed_when_funds_gone():
+    # A PENDING transfer the worker can't satisfy (factory bypasses initiate's fast check).
+    sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
+    transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=500, currency="AED")
+    process_transfer(transfer.id)
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.FAILED
+    assert transfer.failure_reason == "insufficient_funds"
+    assert transfer.ledger_transaction_id is None
+    assert OutboxEvent.objects.filter(event_type="TransferFailed",
+                                      aggregate_id=str(transfer.id)).count() == 1
+
+
+@pytest.mark.django_db
+def test_process_fails_on_account_frozen_after_accept():
+    # Freeze the receiver after the transfer is created → the in-lock require_active check fails it.
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=100, currency="AED")
+    receiver.status = Account.Status.FROZEN
+    receiver.save(update_fields=["status", "updated_at"])
+    process_transfer(transfer.id)
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.FAILED
+    assert transfer.failure_reason == "rule_violation"
+    assert transfer.ledger_transaction_id is None
