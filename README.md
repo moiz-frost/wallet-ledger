@@ -32,11 +32,33 @@ Four ways to poke at a running stack and see what happens end to end:
 | URL | What |
 |---|---|
 | http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) — one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger legs + emitted events + job status. |
-| http://localhost:8000/admin/ | **Django admin** — browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser (`createsuperuser`). |
+| http://localhost:8000/admin/ | **Django admin** — browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser — see below. |
 | http://localhost:5555 | **Flower** — Celery tasks, queues, and worker liveness. |
 | http://localhost:8000/api/v1/docs/ | **Swagger UI** — drive the raw API with your own token. |
 
 The playground and its dev endpoints 404 when `DEBUG=False` — they never exist in a production build.
+All host ports (web, Flower) bind to `127.0.0.1` only, so a DEBUG stack is never exposed to the LAN.
+
+### Admin login
+
+The stack seeds **no** superuser. Create your own interactively:
+
+```bash
+docker compose exec web python manage.py createsuperuser
+```
+
+Or mint a throwaway `admin` / `admin` for local use (idempotent):
+
+```bash
+docker compose exec -T web python manage.py shell -c "from django.contrib.auth import get_user_model; U=get_user_model(); u,_=U.objects.get_or_create(username='admin', defaults={'is_staff':True,'is_superuser':True}); u.is_staff=u.is_superuser=True; u.set_password('admin'); u.save()"
+```
+
+### Demo users
+
+You don't hand-create accounts for the playground. Each scenario calls `POST /playground/api/bootstrap`,
+which provisions a fresh user (`demo_<random>`), a DRF token, a SYSTEM clearing account, and a funded
+sender/receiver pair — see `_provision()` in [apps/playground/views.py](apps/playground/views.py). Demo
+users are regular users, so they drive the API but **cannot** log into `/admin/` (which needs staff).
 
 ## Running the tests
 
