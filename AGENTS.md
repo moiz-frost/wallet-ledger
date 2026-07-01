@@ -172,7 +172,7 @@ different layers** — and **none involve `direction`** (debit + credit are one 
 |---|---|---|---|
 | 1 | Client → API | client retries the request | `transfers.idempotency_key` (client UUID) + `UNIQUE(sender, idempotency_key)` |
 | 2 | Bus → consumer | re-publish / redelivery | `inbox_events` `UNIQUE(event_id, consumer)` |
-| 3 | Consumer → money | bug / race | the posting is one atomic txn; optional service check on `reference` |
+| 3 | Consumer → transfers | bug / race | the posting is one atomic txn; optional service check on `reference` |
 
 - **The client generates the idempotency key** (a UUID) and sends it in the **`Idempotency-Key` header**
   (the single source of truth); the view stores it into `transfers.idempotency_key`. The server never
@@ -250,6 +250,40 @@ in the same txn as the status change.
 
 (On the wire, the envelope's `type` / `occurred_at` / `event_id` are the serialized forms of the
 `outbox_events` columns `event_type` / `created_at` / `id`.)
+
+### As implemented (current — the ground truth)
+
+Runs on **Celery + Redis** (Redis is the broker):
+
+- **Relay** — `relay_outbox` (`apps/events/tasks.py`), a **Celery-beat** task every 5s (static
+  `CELERY_BEAT_SCHEDULE`, not django-celery-beat). Scans `PENDING` outbox rows; for `TransferRequested`
+  it enqueues `process_transfer_task` on the **`transfers`** queue, then marks the row `PUBLISHED`
+  (a failed publish backs off via `available_at`). `TransferCompleted`/`TransferFailed` have no consumer
+  yet and are marked `PUBLISHED` as audit records.
+- **Worker** — `process_transfer_task` → `process_transfer` (`apps/transfers/services.py`): claim
+  `PENDING→PROCESSING`, post, finalise `COMPLETED`/`FAILED` + emit the matching outbox event.
+  **Idempotency is the transfer row lock + the `ledger_transaction_id` marker** — the worker does
+  **not** use the inbox.
+- **Sweeper** — `sweep_stuck_transfers` (`apps/transfers/tasks.py`), a beat task every 60s. Re-enqueues
+  transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold
+  (worker-crash / lost-task backstop). Safe because `process_transfer` is idempotent.
+- **Inbox** — `InboxEvent` (composite `(event_id, consumer)` PK) is **scaffolding for future downstream
+  consumers** (notifications/reporting) to dedup redelivered events. No consumer is wired yet, so it is
+  unused at runtime today.
+
+**Queues:** `transfers` (dedicated money hot-path) + `default` (relay + sweeper), each with its own
+worker (`worker-transfers`, `worker-default`) so transfer latency is never blocked by maintenance work.
+Scale `worker-transfers` independently.
+
+**Delivery mechanics (why the idempotency guards exist):**
+- **`acks_late=True`** — a message is acked only *after* the task returns, so a worker crash mid-task →
+  redelivery (**at-least-once**); tasks are idempotent, so redelivery is safe.
+- **Redis has no native ack/redelivery.** Celery, via **Kombu** (its transport layer), emulates it: a
+  reserved message goes to an "unacked" sorted-set and, if unacked longer than **`visibility_timeout`**
+  (3600s), is restored to the queue. `visibility_timeout` must exceed the longest task runtime.
+- **No result backend** (`task_ignore_result=True`) — the **DB is the source of truth**; a transfer's
+  observable outcome is its row + the outbox audit log, not a Celery result. Worker/queue health comes
+  from Flower + metrics.
 
 ---
 
@@ -548,8 +582,8 @@ account, funds for exactly one transfer* — is the single most important proof 
 - **Stateless API + workers scale horizontally.** Web pods behind a load balancer; Celery workers scale
   out per queue. The outbox decouples request throughput from processing throughput, so bursts queue
   instead of failing (the `202` + async model absorbs spikes).
-- **Worker autoscaling on queue depth** (e.g. KEDA on Celery/Redis queue length) — grow the `money`
-  fleet with load, shrink when idle.
+- **Worker autoscaling on queue depth** (e.g. KEDA on Celery/Redis queue length) — grow the `transfers`
+  worker fleet with load, shrink when idle.
 - **The DB is the write ceiling.** Ledger posting needs strong consistency + row locks, so writes stay
   on a single primary. Mitigations, in order of escalation:
   - **Read replicas** for balance/ledger/status GETs (read-heavy). Authoritative checks stay on the

@@ -225,6 +225,32 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 - **Trade-off:** we choose **strong consistency** (single primary + locks) over write throughput — the
   correct trade for money. Sharding/eventual-consistency is introduced only when scale demands it.
 
+### Async delivery & operability (Celery + Redis)
+
+- **Pipeline:** the **relay** (`relay_outbox`, a Celery-beat task every 5s) publishes `PENDING` outbox
+  rows — enqueuing `process_transfer_task` on the dedicated **`transfers`** queue and marking rows
+  `PUBLISHED`; the **worker** processes them; a **sweeper** (`sweep_stuck_transfers`, every 60s)
+  re-enqueues transfers stuck `PENDING`/`PROCESSING` with nothing posted (worker-crash / lost-task
+  backstop, idempotent to re-run). Both beat tasks run on the `default` queue (`worker-default`) so they
+  never block the `transfers` hot-path (`worker-transfers`), which scales independently.
+- **Delivery semantics:** `acks_late=True` gives **at-least-once** execution (crash mid-task →
+  redelivery) — which is exactly why every task is idempotent. **Redis has no native ack/redelivery**;
+  Celery, via **Kombu** (its transport layer), emulates it with an "unacked" sorted-set + a
+  **`visibility_timeout`** (3600s): a message unacked past the timeout is restored to the queue. The
+  timeout must exceed the longest task runtime, or a still-running task is redelivered.
+- **No result backend** (`task_ignore_result`): the **DB is the source of truth**. A transfer's
+  observable state is its row (`status`/`failure_reason`/`ledger_transaction_id`) + the outbox audit
+  log — not a Celery task result. Operational visibility comes from **structured logs** (keyed by
+  `transfer_id`/`event_id`), **metrics** (transfers-by-status, latency, queue depth), and **Flower** for
+  live worker/queue health — none of which need a result backend.
+- **Inbox is scaffolding, not yet consumed:** `inbox_events` (composite `(event_id, consumer)` PK)
+  exists so future **downstream consumers** (notifications, reporting) can dedup redelivered events; no
+  consumer is wired today, so the table is unused at runtime. The transfer worker's own idempotency is
+  the transfer row lock + `ledger_transaction_id` marker, not the inbox.
+- **Real-time updates (future UI):** clients currently **poll** `GET /transfers/{id}`. For a UI, add
+  **Server-Sent Events (SSE)** — a stream endpoint pushing `PENDING→COMPLETED/FAILED` transitions as they
+  occur (fed from the outbox events / a Redis pub-sub channel), so the client updates without polling.
+
 ---
 
 ## 7. Security & Compliance
@@ -243,7 +269,9 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 **Idempotency strategy** — three boundaries, three guards:
 1. *Client → API:* the client-supplied `Idempotency-Key` (header) + `UNIQUE(sender, idempotency_key)`;
    a duplicate **replays** the original transfer (no double-create).
-2. *Bus → consumer:* `inbox_events UNIQUE(event_id, consumer)` — re-delivery is a no-op.
+2. *Bus → consumer:* `inbox_events` composite PK `(event_id, consumer)` — re-delivery is a no-op. This
+   is **scaffolding for future downstream consumers** (see §6); the transfer worker itself dedups via the
+   transfer row lock + `ledger_transaction_id`.
 3. *Reverse:* `UNIQUE(reverses_transfer_id)` — at most one reversal per transfer.
 
 **Audit design** — the immutable `ledger_entries` (the financial record: what/when, debit/credit,
