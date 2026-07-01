@@ -1,4 +1,5 @@
 import threading
+import uuid
 
 import pytest
 from django.db import IntegrityError, connection, transaction
@@ -8,6 +9,7 @@ from apps.accounts.models import Account
 from apps.common.exceptions import InsufficientFundsError, RuleViolationError
 from apps.ledger.factories import LedgerEntryFactory
 from apps.ledger.models import LedgerEntry
+from apps.ledger.reconciliation import reconcile
 from apps.ledger.services import post_double_entry
 from apps.ledger.validators import check_amount_positive
 
@@ -19,7 +21,7 @@ def _balance(account):
 
 def _topup(account, amount):
     system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
-    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+    post_double_entry(reference=f"tp-{account.account_id}", kind=LedgerEntry.Kind.TOPUP,
                       debit_account=system, credit_account=account, amount_minor=amount)
 
 
@@ -223,6 +225,54 @@ def test_concurrent_debits_cannot_double_spend():
 
     assert sorted(results) == ["insufficient", "ok"]  # exactly one won the lock
     assert _balance(sender) == 0  # no double-spend, never negative
+
+
+# --- reconciliation ------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_reconcile_healthy_ledger():
+    system = AccountFactory(system=True, account_id="clearing")
+    a = AccountFactory()
+    b = AccountFactory()
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=a, amount_minor=1000)
+    post_double_entry(reference="txf", kind=LedgerEntry.Kind.TRANSFER,
+                      debit_account=a, credit_account=b, amount_minor=300)
+    assert reconcile() == []
+
+
+@pytest.mark.django_db
+def test_reconcile_detects_bad_balance_after():
+    a = AccountFactory()
+    LedgerEntryFactory(account=a, reference="c1", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=100, balance_after=100)
+    LedgerEntryFactory(account=a, reference="c2", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=100, balance_after=999)  # should be 200
+    assert any("balance_after" in v for v in reconcile())
+
+
+@pytest.mark.django_db
+def test_reconcile_detects_unbalanced_transaction():
+    system = AccountFactory(system=True, account_id="clearing")  # SYSTEM isolates the zero-sum check
+    b = AccountFactory()
+    txn = uuid.uuid7()
+    LedgerEntryFactory(account=system, reference="u", direction=LedgerEntry.Direction.DEBIT,
+                       amount_minor=100, balance_after=-100, transaction_id=txn)
+    LedgerEntryFactory(account=b, reference="u", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=50, balance_after=50, transaction_id=txn)  # 100 != 50
+    assert any("zero-sum" in v for v in reconcile())
+
+
+@pytest.mark.django_db
+def test_reconcile_detects_negative_user_balance():
+    a = AccountFactory()  # USER
+    b = AccountFactory()
+    txn = uuid.uuid7()
+    LedgerEntryFactory(account=a, reference="n", direction=LedgerEntry.Direction.DEBIT,
+                       amount_minor=100, balance_after=-100, transaction_id=txn)
+    LedgerEntryFactory(account=b, reference="n", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=100, balance_after=100, transaction_id=txn)
+    assert any("negative" in v for v in reconcile())
 
 
 # Note: append-only is enforced by service discipline (this is the only writer) + a restricted

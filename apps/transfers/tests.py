@@ -1,3 +1,4 @@
+import random
 import threading
 import uuid
 from datetime import timedelta
@@ -15,6 +16,7 @@ from apps.common.exceptions import InsufficientFundsError, RuleViolationError
 from apps.events.models import OutboxEvent
 from apps.events.tasks import relay_outbox
 from apps.ledger.models import LedgerEntry
+from apps.ledger.reconciliation import reconcile
 from apps.ledger.services import post_double_entry
 from apps.transfers.factories import TransferFactory
 from apps.transfers.models import Transfer
@@ -34,7 +36,7 @@ def _balance(account):
 
 def _fund(account, amount):
     system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
-    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+    post_double_entry(reference=f"tp-{account.account_id}", kind=LedgerEntry.Kind.TOPUP,
                       debit_account=system, credit_account=account, amount_minor=amount)
 
 
@@ -375,3 +377,39 @@ def test_concurrent_double_process_fails_once():
     assert transfer.status == Transfer.Status.FAILED
     assert LedgerEntry.objects.filter(reference=tid).count() == 0
     assert OutboxEvent.objects.filter(event_type="TransferFailed", aggregate_id=tid).count() == 1
+
+
+# --- consistency: invariants hold after a concurrent workload ------------------
+
+@pytest.mark.django_db(transaction=True)
+def test_ledger_stays_consistent_under_concurrent_transfers():
+    """Randomised concurrent transfers (some fail) → reconciliation finds no money created or lost."""
+    random.seed(1234)
+    accounts = [AccountFactory() for _ in range(5)]
+    for a in accounts:
+        _fund(a, 1000)
+
+    plan = []
+    for i in range(30):
+        src, dst = random.sample(range(5), 2)
+        amount = random.choice([100, 300, 500, 900])
+        plan.append((src, dst, amount, f"k{i}"))
+
+    def run_one(src, dst, amount, key):
+        try:
+            transfer, _ = initiate_transfer(sender=accounts[src], receiver=accounts[dst],
+                                            amount_minor=amount, currency="AED", idempotency_key=key)
+            process_transfer(transfer.id)
+        except InsufficientFundsError:
+            pass  # rejected at the sync fast-check — fine
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=run_one, args=args) for args in plan]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert reconcile() == []                              # balances consistent, zero-sum, no negative USER
+    assert sum(_balance(a) for a in accounts) == 5000     # money only moved between users; none created/lost

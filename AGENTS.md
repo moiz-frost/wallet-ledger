@@ -345,12 +345,12 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
   `COMPLETED` transfer can be reversed (else `422 invalid_state`). Edge case: if the receiver already
   spent the funds the reversal may push them negative (a **clawback**) — a documented business policy
   decision; reversals may bypass the no-overdraft check.
-- **Reconciliation (scheduled, django-celery-beat) — distinct from the sweeper:** the sweeper recovers
-  *delivery*; reconciliation verifies *integrity*. It periodically asserts, from `ledger_entries`:
-  (1) every account (USER **and** SYSTEM) — `latest balance_after == SUM(credits) − SUM(debits)`;
-  (2) every `transaction_id` — `SUM(credit) == SUM(debit)`; (3) **system-wide — `SUM(all balances) == 0`**
-  (double-entry conservation: no money created or destroyed). On any mismatch it emits a
-  `ledger.discrepancy` metric + alert and writes a report — it **never auto-mutates**. (External/bank
+- **Reconciliation (distinct from the sweeper):** the sweeper recovers *delivery*; reconciliation
+  verifies *integrity*. Implemented in `apps/ledger/reconciliation.py::reconcile()`, run by the
+  `reconcile_task` beat job and on demand via `manage.py reconcile`. It asserts, from `ledger_entries`:
+  (1) every account — each entry's `balance_after` equals the running signed sum, USER never negative;
+  (2) every `transaction_id` — `SUM(credit) == SUM(debit)`; (3) **system-wide — credits == debits**
+  (no money created or destroyed). It returns the violations and **never auto-mutates**. (External/bank
   reconciliation is out of scope — no external money movement here.)
 
 ---
@@ -571,7 +571,7 @@ The brief's "Constraints (Designed to Test You)" each map to a named test (use r
 - **Concurrent requests** — `test_concurrent_transfers_no_double_spend`: 20 threads POST a 100 transfer from an account funded for exactly 100 → exactly **one** `COMPLETED`, the rest `FAILED(insufficient_funds)`, final balance `0`, never negative. `test_no_deadlock_AB_BA`: concurrent A→B and B→A both complete (deterministic ascending-id lock order).
 - **Duplicate requests** — `test_idempotent_transfer_concurrent`: the same `Idempotency-Key` POSTed 5× concurrently → exactly **one** `transfers` row; all 5 responses carry the same `transfer_id`. `test_event_redelivery_once`: the same `TransferRequested` delivered twice → inbox dedups → ledger posted **once**.
 - **Worker fails mid-processing** — `test_crash_before_post`: worker claims `PROCESSING` then raises before posting → txn rolls back (no partial entries); the sweeper re-enqueues → exactly one posting. `test_crash_after_post_before_ack`: worker posts then dies before confirming → re-delivery hits the inbox → **no double-post**, ends `COMPLETED`.
-- **System remains consistent** — `test_global_invariants_after_workload`: run a randomized mix of concurrent transfers + failures + a reversal, then assert every account `balance == SUM(credits) − SUM(debits)`, **system-wide `SUM(all balances) == 0`**, per-`transaction_id` zero-sum, no negative USER balance, entries immutable. (The reconciliation invariant as a property test — the strongest single proof of correctness.)
+- **System remains consistent** — `test_ledger_stays_consistent_under_concurrent_transfers`: run a randomized mix of concurrent transfers (some fail), then assert `reconcile()` finds no violations (per-account balance consistency, per-`transaction_id` zero-sum, system-wide credits == debits, no negative USER) and money is conserved. (The reconciliation invariant as a property test — the strongest single proof of correctness.)
 
 Coverage focus is the **money-movement core**, not framework glue. The headline test — *N threads, one
 account, funds for exactly one transfer* — is the single most important proof of correctness.

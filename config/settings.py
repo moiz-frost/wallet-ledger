@@ -167,4 +167,5 @@ CELERY_TIMEZONE = "UTC"
 CELERY_BEAT_SCHEDULE = {
     "relay-outbox": {"task": "apps.events.tasks.relay_outbox", "schedule": 5.0},
     "sweep-stuck-transfers": {"task": "apps.transfers.tasks.sweep_stuck_transfers", "schedule": 60.0},
+    "reconcile-ledger": {"task": "apps.ledger.tasks.reconcile_task", "schedule": 300.0},
 }
