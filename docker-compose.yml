@@ -53,7 +53,7 @@ services:
     # Single dev environment: migrate, collect static (WhiteNoise), then Django's dev server.
     command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput && python manage.py runserver 0.0.0.0:8000"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"   # loopback only — DEBUG app + unauth playground must not reach the LAN
 
   # Dedicated worker for the transfers (money hot-path) queue — scale this independently.
   worker-transfers:
@@ -74,7 +74,7 @@ services:
     <<: *app
     command: celery -A config flower --port=5555
     ports:
-      - "5555:5555"
+      - "127.0.0.1:5555:5555"   # loopback only — Flower has no auth
 
 volumes:
   pgdata:

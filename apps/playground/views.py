@@ -62,9 +62,9 @@ def index(request):
     return render(request, "playground/index.html")
 
 
+@_dev_only
 @csrf_exempt
 @require_POST
-@_dev_only
 def bootstrap(request):
     fund = int(request.GET.get("fund", 100000))
     token, sender, receiver = _provision(fund)
@@ -76,9 +76,9 @@ def bootstrap(request):
     })
 
 
+@_dev_only
 @csrf_exempt
 @require_POST
-@_dev_only
 def stuck(request):
     """Create a transfer stuck in PROCESSING (old timestamp, nothing posted) for the sweeper to recover."""
     fund = int(request.GET.get("fund", 100000))
@@ -93,23 +93,23 @@ def stuck(request):
                          "sender": sender.account_id, "receiver": receiver.account_id})
 
 
+@_dev_only
 @csrf_exempt
 @require_POST
-@_dev_only
 def relay(request):
     return JsonResponse({"published": relay_outbox()})
 
 
+@_dev_only
 @csrf_exempt
 @require_POST
-@_dev_only
 def sweep(request):
     return JsonResponse({"re_enqueued": sweep_stuck_transfers()})
 
 
+@_dev_only
 @csrf_exempt
 @require_POST
-@_dev_only
 def reconcile_view(request):
     violations = reconcile()
     return JsonResponse({"ok": not violations, "violations": violations})

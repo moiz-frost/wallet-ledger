@@ -10,6 +10,8 @@ def test_dev_endpoints_404_when_not_debug(client, settings):
     assert client.get("/playground/").status_code == 404
     assert client.post("/playground/api/bootstrap").status_code == 404
     assert client.post("/playground/api/reconcile").status_code == 404
+    # DEBUG gate is outermost → any method 404s (no 405 that would disclose the endpoint exists).
+    assert client.get("/playground/api/bootstrap").status_code == 404
 
 
 @pytest.mark.django_db
