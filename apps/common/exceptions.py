@@ -88,4 +88,9 @@ def exception_handler(exc, context):
     code, status_code = _DRF_MAP.get(type(exc), ("error", response.status_code))
     detail = response.data
     message = detail.get("detail") if isinstance(detail, dict) and "detail" in detail else None
-    return _envelope(code, str(message) if message else "Request failed.", status_code)
+    env = _envelope(code, str(message) if message else "Request failed.", status_code)
+    # Preserve the protocol headers DRF set: WWW-Authenticate (401), Retry-After (429).
+    for header in ("WWW-Authenticate", "Retry-After"):
+        if header in response:
+            env[header] = response[header]
+    return env

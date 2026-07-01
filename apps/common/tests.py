@@ -66,6 +66,13 @@ def test_drf_permission_denied_is_403():
     assert resp.data["error"]["code"] == "forbidden"
 
 
+def test_throttled_preserves_retry_after_header():
+    resp = exception_handler(drf_exceptions.Throttled(wait=30), {})
+    assert resp.status_code == 429
+    assert resp.data["error"]["code"] == "rate_limited"
+    assert resp["Retry-After"] == "30"  # header DRF set must survive the envelope
+
+
 # --- envelope renderer → {"data": ...} on success ------------------------------
 
 def _render(data, status_code):
