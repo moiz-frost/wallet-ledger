@@ -29,6 +29,11 @@ Stack: **Python · Django + DRF · Celery · Redis · PostgreSQL**. It is a **si
 monolith** — simple to run and reason about, with clean module seams that could later be split into
 services.
 
+**Scope of this build:** the same-currency transfer pipeline (sync accept → async posting), the
+double-entry ledger, idempotency, reconciliation, rate limiting, and observability are implemented.
+Topup and reverse are *designed here* — they inform the schema and event model — but are **not built**
+in this iteration.
+
 ---
 
 ## 2. Architecture
@@ -242,9 +247,10 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
   timeout must exceed the longest task runtime, or a still-running task is redelivered.
 - **No result backend** (`task_ignore_result`): the **DB is the source of truth**. A transfer's
   observable state is its row (`status`/`failure_reason`/`ledger_transaction_id`) + the outbox audit
-  log — not a Celery task result. Operational visibility comes from **structured logs** (keyed by
-  `transfer_id`/`event_id`), **metrics** (transfers-by-status, latency, queue depth), and **Flower** for
-  live worker/queue health — none of which need a result backend.
+  log — not a Celery task result. Operational visibility comes from **structured logs with a correlation
+  id** (`X-Request-ID`, bound to the `transfer_id` in the worker so one transfer is traceable across API
+  and worker — *implemented*) and **Flower** for live worker/queue health (*running on `:5555`*); domain
+  **metrics** (transfers-by-status, latency, queue depth) are *planned*. None need a result backend.
 - **Inbox is scaffolding, not yet consumed:** `inbox_events` (composite `(event_id, consumer)` PK)
   exists so future **downstream consumers** (notifications, reporting) can dedup redelivered events; no
   consumer is wired today, so the table is unused at runtime. The transfer worker's own idempotency is
@@ -266,8 +272,10 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
   business logic; `amount_minor > 0`; same-currency only (`request == sender == receiver` currency);
   the `Idempotency-Key` header is required on `POST /transfers`. Validation failures return a
   consistent `422` envelope.
-- **Rate limiting / abuse prevention:** DRF throttling (Redis-backed), a tighter scope on the money
-  endpoints, keyed on the verified token plus a per-IP backstop.
+- **Rate limiting / abuse prevention:** DRF throttling (Redis-backed). Implemented as
+  `TransfersRateThrottle` (a `UserRateThrottle` subclass, scope `transfers`, default 60/min,
+  env-tunable) on `POST /transfers`, keyed on the authenticated user → `429 rate_limited` with a
+  `Retry-After` header. (Key on the verified token/user, never an unverified client claim.)
 
 **Idempotency strategy** — the same "unique key + insert-or-replay" idea applied at every boundary:
 1. *Client → API:* the client-supplied `Idempotency-Key` (header) + `UNIQUE(sender, idempotency_key)`;

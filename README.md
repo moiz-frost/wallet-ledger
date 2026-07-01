@@ -3,27 +3,126 @@
 An event-driven wallet backend: **asynchronous, idempotent account-to-account transfers** on an
 immutable **double-entry ledger**. Django + DRF + Celery + Redis + Postgres.
 
-Correctness and auditability over cleverness — this is a money system. The deep design rationale is in
-[AGENTS.md](AGENTS.md) (architecture + invariants) and [DESIGN.md](DESIGN.md) (decision log). This
-README is the practical entry point.
+Correctness and auditability over cleverness — this is a money system. The full architecture,
+data-model rationale, event flow, failure handling, scaling, and security live in
+**[DESIGN.md](DESIGN.md)**; `AGENTS.md` is the implementation contract (invariants + exact schema).
+This README is the practical entry point.
 
-## Quickstart
+## Setup
+
+Prerequisites: **Docker + Docker Compose**. Nothing else — Python, Postgres, and Redis all run in
+containers.
 
 ```bash
-docker compose up            # db, redis, web (auto-migrates), two workers, beat
+docker compose up   # db, redis, web (auto-migrates), worker-transfers, worker-default, beat, flower
 ```
 
-- API: http://localhost:8000/api/v1/
-- Interactive docs (Swagger UI): http://localhost:8000/api/v1/docs/ · OpenAPI schema: `/api/v1/schema/`
+That's the whole stack. `web` runs migrations on start, so there's no separate migrate step. Services:
 
-Create a user and an API token:
+| Service | Port (host) | Role |
+|---|---|---|
+| `web` | 8000 | Django/DRF API (dev server) |
+| `db` | 5432 (loopback) | PostgreSQL |
+| `redis` | 6379 (loopback) | Celery broker + rate-limit cache |
+| `worker-transfers` | — | Celery worker, `transfers` queue (money hot-path) |
+| `worker-default` | — | Celery worker, `default` queue (relay / sweeper / reconcile) |
+| `beat` | — | Celery scheduler |
+| `flower` | 5555 (loopback) | Celery monitoring UI |
+
+Configuration is environment-driven (see `docker-compose.yml` / `config/settings.py`): `DATABASE_URL`,
+`REDIS_URL`, `CACHE_URL`, `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`, `TRANSFERS_THROTTLE_RATE`.
+
+Create a user + API token (every request needs `Authorization: Token <token>`):
 
 ```bash
 docker compose exec web python manage.py createsuperuser
 docker compose exec web python manage.py drf_create_token <username>
 ```
 
-Every request needs `Authorization: Token <token>`.
+## Running the API
+
+The API is the `web` service — already up after `docker compose up`, serving
+http://localhost:8000/api/v1/. To run it standalone (Postgres + Redis reachable, env set):
+
+```bash
+python manage.py migrate
+python manage.py runserver 0.0.0.0:8000   # development
+gunicorn config.wsgi                       # production
+```
+
+## Running the worker
+
+Transfers are processed **asynchronously**, so the API is only useful with the workers running.
+`docker compose up` starts all three; to run them yourself (project root, Postgres + Redis reachable):
+
+```bash
+celery -A config worker -Q transfers -l info   # money hot-path — processes transfers
+celery -A config worker -Q default   -l info   # maintenance — outbox relay, sweeper, reconciliation
+celery -A config beat -l info                  # scheduler — relay (5s), sweeper (60s), reconcile (300s)
+```
+
+- The **`transfers`** queue is dedicated to money movement so it's never blocked behind maintenance
+  work. Scale it independently: `docker compose up -d --scale worker-transfers=4`.
+- The **`default`** queue runs the beat-driven tasks (relay / sweeper / reconcile).
+- **`beat`** must run (exactly one instance), or nothing gets relayed, swept, or reconciled.
+
+## API documentation
+
+Interactive: **Swagger UI at http://localhost:8000/api/v1/docs/** (OpenAPI schema at
+`/api/v1/schema/`). All paths are under `/api/v1/`; every response uses a standard envelope —
+`{"data": …}` on success, `{"error": {"code","message"}}` on failure.
+
+| Method | Path | Purpose | Auth | Returns |
+|---|---|---|---|---|
+| `POST` | `/transfers/` | initiate transfer (idempotent, async) | owner of sender | `202` (`200` on replay) |
+| `GET` | `/transfers/{id}/` | transfer status | party | `200` |
+| `GET` | `/accounts/{id}/balance/` | current balance | owner | `200` |
+| `GET` | `/accounts/{id}/ledger/` | ledger history (keyset-paginated) | owner | `200` |
+
+- **`POST /transfers/`** requires an `Idempotency-Key` header (`400` if missing). Body:
+  `{sender_account_id, receiver_account_id, amount_minor, currency}`. Returns
+  `{"data": {"transfer_id": "<uuid>", "status": "PENDING"}}`; a duplicate key **replays** the original
+  (`200`, not a second transfer). Poll `GET /transfers/{id}/` for the outcome.
+- **`GET /accounts/{id}/ledger/`** → `{"data": {"items": [...], "next_cursor": <id|null>}}`; pass
+  `?cursor=<next_cursor>` for the next page. Each item carries `direction`, `amount_minor`, `currency`,
+  `balance_after`, `reference`, `created_at`.
+
+Error codes → HTTP: `bad_request` 400 · `validation_error` / `rule_violation` / `insufficient_funds`
+422 · `unauthorized` 401 · `forbidden` 403 · `not_found` 404 · `rate_limited` 429.
+
+## Assumptions
+
+1. **Same-currency only** (no FX) — currency is validated synchronously before enqueue.
+2. **Accounts are provisioned out-of-band** (admin / seed / playground); there is no public
+   create-account or registration API in scope. Wallets are funded from a SYSTEM clearing account.
+3. **Auth is a simple token** (per the brief) — no registration, refresh, or RBAC; one token = one user.
+4. **Money is integer minor units** (fils/cents); the client sends `amount_minor`. No float/decimal money.
+5. **Single Postgres primary, single region** — strong consistency over throughput; read replicas /
+   sharding are designed-for ([DESIGN.md](DESIGN.md) §6), not deployed.
+6. **Only the core transfer is asynchronous.** Topup and reverse are *designed* as synchronous admin
+   operations but are **not implemented** in this build.
+7. **Redis is trusted "enough" as a broker**, backstopped by DB-as-source-of-truth + a reconciliation
+   job — the broker delivers work, the DB holds truth.
+8. **The local stack runs with `DEBUG=True`.** Production hardening (real `SECRET_KEY`, SSL/HSTS, the
+   restricted append-only DB role, tight `ALLOWED_HOSTS`) is gated on `DEBUG=False` and documented, not
+   the default local posture.
+
+## Trade-offs
+
+The full decision log — 13 decisions, each with its rejected alternative — is in
+**[DESIGN.md §8](DESIGN.md)**. The load-bearing ones:
+
+| Decision | Chosen | Over | Why / cost |
+|---|---|---|---|
+| Deployment | Single-domain modular monolith | Microservices | No distributed txn for atomic debit+credit; lose independent deploy/scale. |
+| Balance | Derived from `balance_after` | Mutable balance column | Append-only, drift-free, free history; a balance read is a latest-entry lookup, not O(1). |
+| Event delivery | Transactional outbox + inbox | Direct enqueue | No lost/rolled-back events + a durable audit log; cost is more moving parts (relay/sweeper/ack). |
+| Idempotency | Client key + `UNIQUE`; duplicate → replay | Idempotency table / `409` | Minimal; a key reused for a *different* op replays the original. |
+| Concurrency | Pessimistic per-row lock, ascending-id order | Optimistic / advisory locks | Deadlock-safe; serializes a hot account (the write ceiling). |
+| DB constraints | Minimal — validate in app, keep only idempotency uniques | Full DB constraints | Throughput + shard-friendly; relies on app code + reconciliation. |
+| Consistency | Strong (single primary + locks) | Eventual / sharded up front | Correct for money; shard only when scale genuinely demands it. |
+
+---
 
 ## Explore & observe
 
@@ -69,45 +168,6 @@ docker compose exec web pytest -q
 Concurrency tests use a real DB (`transactional_db`) so `select_for_update` actually engages. The
 headline test — N threads racing one account funded for a single transfer → exactly one `COMPLETED` —
 is the strongest single proof of correctness.
-
-## API
-
-All paths under `/api/v1/`, all responses in a standard envelope: `{"data": …}` on success,
-`{"error": {"code", "message"}}` on failure.
-
-| Method | Path | Purpose | Returns |
-|---|---|---|---|
-| `GET` | `/accounts/{id}/balance/` | current balance (owner only) | `200` |
-| `GET` | `/accounts/{id}/ledger/` | ledger history, keyset-paginated (owner only) | `200` |
-| `POST` | `/transfers/` | initiate transfer (idempotent) | **async `202`** |
-| `GET` | `/transfers/{id}/` | transfer status (party only) | `200` |
-
-`POST /transfers/` requires an `Idempotency-Key` header; a duplicate key **replays** the original
-transfer (`200`) rather than creating a second. Response:
-`{"data": {"transfer_id": "<uuid>", "status": "PENDING"}}` — poll `GET /transfers/{id}/` for the outcome.
-
-`GET /accounts/{id}/ledger/` returns `{"data": {"items": [...], "next_cursor": <id|null>}}`; pass
-`?cursor=<next_cursor>` for the next page.
-
-## How it works
-
-- **Double-entry ledger** — money moves only by appending balanced debit/credit rows; balance is
-  *derived* from the latest `balance_after`, never stored or mutated.
-- **Async pipeline** — `POST /transfers` accepts synchronously (fast balance pre-check) and writes a
-  `TransferRequested` outbox row in the same txn. A Celery-beat **relay** enqueues it; a worker posts the
-  double-entry and finalises `COMPLETED`/`FAILED`. A **sweeper** re-enqueues crashed transfers.
-- **Idempotency at three layers** — client key `UNIQUE(sender, idempotency_key)`; ledger-level
-  `UNIQUE(reference, direction)` makes worker posting exactly-once under duplicate delivery; inbox
-  `(event_id, consumer)` for future downstream consumers.
-- **Concurrency** — accounts locked with a per-row `select_for_update().get()` in ascending-id order
-  (deadlock-safe); no-overdraft re-checked inside the lock.
-- **Reconciliation** — `manage.py reconcile` (also a beat job) walks the ledger for per-account balance
-  consistency, per-transaction zero-sum, and system-wide credits == debits.
-- **Security** — token auth; owner-only access (no IDOR); per-user rate limiting on `POST /transfers`;
-  append-only ledger enforced at the DB layer in production via
-  [`ops/ledger-append-only.sql`](ops/ledger-append-only.sql).
-- **Observability** — a correlation id (`X-Request-ID`, honored from the client) is bound per request
-  and, in the worker, to the `transfer_id`, so structured logs trace a transfer across API and worker.
 
 ## Operational commands
 
