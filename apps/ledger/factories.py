@@ -1,7 +1,7 @@
 """factory_boy factory for the ledger app (test-only; factory_boy is a dev dependency).
 
 `LedgerEntryFactory()` builds a valid CREDIT posting and creates its own account via a
-SubFactory. `transaction_id` is left to the model default (uuid4). Override any field per
+SubFactory. `transaction_id` is left to the model default (uuid7). Override any field per
 test, e.g. `LedgerEntryFactory(amount_minor=250, direction=LedgerEntry.Direction.DEBIT)`.
 """
 

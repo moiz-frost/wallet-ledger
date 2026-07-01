@@ -26,7 +26,7 @@ class LedgerEntry(models.Model):
 
     id = models.BigAutoField(primary_key=True)
     # Groups the legs of ONE movement; the posting service assigns one shared value per movement.
-    transaction_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    transaction_id = models.UUIDField(default=uuid.uuid7, editable=False)
     reference = models.CharField(max_length=64)  # business id (e.g. the transfer_id)
     kind = models.CharField(max_length=16, choices=Kind.choices)
     account = models.ForeignKey(

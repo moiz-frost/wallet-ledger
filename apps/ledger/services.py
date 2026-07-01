@@ -45,7 +45,7 @@ def post_double_entry(*, reference, kind, debit_account, credit_account, amount_
     if debit.account_type == Account.Type.USER and debit_after < 0:
         raise InsufficientFundsError(details={"shortfall_minor": -debit_after})
 
-    txn = transaction_id or uuid.uuid4()
+    txn = transaction_id or uuid.uuid7()
     common = {"transaction_id": txn, "reference": reference, "kind": kind, "currency": debit.currency}
     debit_entry = LedgerEntry.objects.create(
         account=debit, direction=LedgerEntry.Direction.DEBIT,
