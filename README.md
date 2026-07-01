@@ -25,6 +25,19 @@ docker compose exec web python manage.py drf_create_token <username>
 
 Every request needs `Authorization: Token <token>`.
 
+## Explore & observe
+
+Four ways to poke at a running stack and see what happens end to end:
+
+| URL | What |
+|---|---|
+| http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) — one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger legs + emitted events + job status. |
+| http://localhost:8000/admin/ | **Django admin** — browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser (`createsuperuser`). |
+| http://localhost:5555 | **Flower** — Celery tasks, queues, and worker liveness. |
+| http://localhost:8000/api/v1/docs/ | **Swagger UI** — drive the raw API with your own token. |
+
+The playground and its dev endpoints 404 when `DEBUG=False` — they never exist in a production build.
+
 ## Running the tests
 
 ```bash
@@ -91,6 +104,7 @@ apps/
   transfers/  transfers + transfer API + the async worker
   events/     outbox/inbox models + relay + sweeper
   common/     envelope, exceptions, throttling, observability
+  playground/ DEBUG-only interactive tester (page + dev endpoints)
 config/       settings, urls, celery
 ops/          operational SQL (append-only DB role)
 ```

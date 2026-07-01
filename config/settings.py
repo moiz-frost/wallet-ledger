@@ -59,6 +59,7 @@ LOCAL_APPS = [
     "apps.ledger",
     "apps.transfers",
     "apps.events",
+    "apps.playground",  # DEBUG-only interactive tester (views 404 when DEBUG=False)
 ]
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 
@@ -189,6 +190,8 @@ LOGGING = {
 CELERY_BROKER_URL = env("REDIS_URL", default="redis://localhost:6379/0")
 CELERY_TASK_IGNORE_RESULT = True           # no result backend — all state lives in the DB
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False    # keep Django LOGGING (structured + correlation id) in the worker
+CELERY_WORKER_SEND_TASK_EVENTS = True       # emit task events so Flower can observe the pipeline live
+CELERY_TASK_SEND_SENT_EVENT = True
 CELERY_TASK_ACKS_LATE = True               # ack only after the task returns → redelivery on crash
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1      # one transfer at a time per worker process
