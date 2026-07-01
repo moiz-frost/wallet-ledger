@@ -11,6 +11,7 @@ class OutboxEvent(models.Model):
         PENDING = "PENDING", "Pending"
         PUBLISHED = "PUBLISHED", "Published"
         FAILED = "FAILED", "Failed"
+        DEAD = "DEAD", "Dead"  # relay gave up after OUTBOX_MAX_ATTEMPTS → dead-letter, alert + manual replay
 
     id = models.BigAutoField(primary_key=True)
     event_id = models.UUIDField(default=uuid.uuid7, editable=False, db_index=True)

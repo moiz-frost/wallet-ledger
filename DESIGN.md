@@ -99,8 +99,8 @@ and reusable by the worker.
   (`PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `failure_reason`, `attempts`, `ledger_transaction_id`,
   `kind` (`TRANSFER`/`REVERSAL`), `reverses_transfer_id`, timestamps.
 - **`outbox_events`** — `id` (event id), `event_type`, `aggregate_id`, `payload`, `status`
-  (`pending→published→confirmed→dead`), `attempts`, `next_attempt_at`, timestamps. **Append-only —
-  also the durable audit log.**
+  (`PENDING → PUBLISHED`; `DEAD` after `OUTBOX_MAX_ATTEMPTS` failed publishes), `attempts`,
+  `available_at` (backoff), timestamps. **Append-only — also the durable audit log.**
 - **`inbox_events`** — `(event_id, consumer)` PK, `processed_at` — consumer dedup + ack record.
 
 **DB constraints are deliberately minimal** (for write throughput, simpler dumps, and shard-friendliness):
@@ -192,7 +192,8 @@ half-done work.
 | **Worker crashes mid-processing** | no (rollback) | request re-delivered; reprocessed safely (inbox dedups) | No |
 | Stuck `PENDING` (crash before publish) | transfer row only | sweeper publishes the outbox row | No |
 | Stuck `PROCESSING` (ack lost) | maybe | sweeper re-publishes; inbox prevents a double-post | No |
-| Event exhausts retries | nothing financial | `dead` → alert → manual inspect/replay | No |
+| Outbox event won't publish (repeated failure) | nothing financial | relay caps at `OUTBOX_MAX_ATTEMPTS` → `DEAD` → alert → manual replay | No |
+| **Poison worker task** (repeated unexpected error) | no (rollback each try) | bounded retry (≤5, backoff) → terminal `FAILED(processing_error)` | No |
 | Completed transfer must be undone (fraud/refund) | money moved | a separate `REVERSAL` transfer | **Yes** |
 
 **Recovery strategy:**
@@ -200,8 +201,11 @@ half-done work.
 - **Sweeper** (Celery beat) operates on `outbox_events`: re-publishes `pending` and
   `published`-but-unconfirmed-past-TTL rows with exponential backoff; convergence is automatic because
   the inbox makes re-sends safe. After `max_attempts` → `dead`.
-- **Dead-letter:** a `dead` event stops auto-retrying, **alerts**, and supports manual inspect/replay. A
-  financial event always ends in a business outcome (`COMPLETED`/`FAILED`) or `dead` — never silently
+- **Dead-letter (implemented):** the relay caps retries at `OUTBOX_MAX_ATTEMPTS` (default 10) → marks
+  the event `DEAD`, logs an alert, and stops retrying; `manage.py replay_dead_events` (or the admin
+  "replay" action) returns them to `PENDING`. Separately, the worker task retries an unexpected error up
+  to 5× with backoff, then dead-letters the transfer to `FAILED(processing_error)` so a poison message
+  can't loop forever. A financial event always ends `COMPLETED`/`FAILED` or `DEAD` — never silently
   dropped. (Insufficient funds is a *business success* that emits `TransferFailed`, not a dead-letter.)
 - **Reconciliation** (Celery beat, distinct from the sweeper — it verifies *integrity*, not delivery):
   asserts every account `balance == SUM(credits) − SUM(debits)`, per-`transaction_id` zero-sum, and

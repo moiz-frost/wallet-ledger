@@ -258,16 +258,19 @@ Runs on **Celery + Redis** (Redis is the broker):
 - **Relay** — `relay_outbox` (`apps/events/tasks.py`), a **Celery-beat** task every 5s (static
   `CELERY_BEAT_SCHEDULE`, not django-celery-beat). Scans `PENDING` outbox rows; for `TransferRequested`
   it enqueues `process_transfer_task` on the **`transfers`** queue, then marks the row `PUBLISHED`
-  (a failed publish backs off via `available_at`). `TransferCompleted`/`TransferFailed` have no consumer
-  yet and are marked `PUBLISHED` as audit records.
+  (a failed publish backs off via `available_at`, then **dead-letters to `DEAD` after
+  `OUTBOX_MAX_ATTEMPTS`** with an alert log; `manage.py replay_dead_events` / the admin "replay" action
+  requeues). `TransferCompleted`/`TransferFailed` have no consumer yet and are marked `PUBLISHED` as
+  audit records.
 - **Worker** — `process_transfer_task` → `process_transfer` (`apps/transfers/services.py`): claim
   `PENDING→PROCESSING`, post, finalise `COMPLETED`/`FAILED` + emit the matching outbox event.
   **Exactly-once is ledger-level idempotency** — `UNIQUE(reference, direction)` on `ledger_entries`
   makes the posting exactly-once (a duplicate delivery's insert raises `IntegrityError` → no-op); the
   failure path (no ledger row to dedup) is deduped by a compare-and-set on the transfer status. **No
   transfer-row lock** — the DB constraint elects the single winner, the same idea as the API idempotency
-  key one layer down. The account row lock (in `post_double_entry`) still serializes overspend. The
-  worker does **not** use the inbox.
+  key one layer down. The account row lock (in `post_double_entry`) still serializes overspend. An
+  **unexpected/infra error retries ≤5× with backoff, then dead-letters the transfer to
+  `FAILED(processing_error)`** (poison-message cap). The worker does **not** use the inbox.
 - **Sweeper** — `sweep_stuck_transfers` (`apps/transfers/tasks.py`), a beat task every 60s. Re-enqueues
   transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold
   (worker-crash / lost-task backstop). Safe because `process_transfer` is idempotent.

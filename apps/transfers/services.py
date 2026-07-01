@@ -39,6 +39,29 @@ def _event_payload(transfer):
     }
 
 
+def _fail_transfer(transfer_id, reason):
+    """Idempotently mark a transfer FAILED (compare-and-set) + emit TransferFailed. True if it changed."""
+    with transaction.atomic():
+        changed = (
+            Transfer.objects.filter(id=transfer_id)
+            .exclude(status__in=[Transfer.Status.COMPLETED, Transfer.Status.FAILED])
+            .update(status=Transfer.Status.FAILED, failure_reason=reason,
+                    completed_at=timezone.now(), updated_at=timezone.now())
+        )
+        if changed:
+            OutboxEvent.objects.create(
+                event_type="TransferFailed", aggregate_id=str(transfer_id),
+                payload=_event_payload(Transfer.objects.get(id=transfer_id)),
+            )
+    return bool(changed)
+
+
+def dead_letter_transfer(transfer_id, reason="processing_error"):
+    """Terminal give-up for a poison message (worker retries exhausted): fail it once and alert."""
+    if _fail_transfer(transfer_id, reason):
+        logger.error("transfer dead-lettered transfer_id=%s reason=%s", transfer_id, reason)
+
+
 @transaction.atomic
 def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_key):
     """Accept a transfer synchronously. Returns (transfer, created)."""
@@ -113,17 +136,6 @@ def process_transfer(transfer_id):
         raise  # a different integrity error — let it propagate so the task retries
     except DomainError as exc:
         # No ledger row was written (e.g. insufficient funds) → fail exactly once via compare-and-set.
-        with transaction.atomic():
-            changed = (
-                Transfer.objects.filter(id=transfer_id)
-                .exclude(status__in=[Transfer.Status.COMPLETED, Transfer.Status.FAILED])
-                .update(status=Transfer.Status.FAILED, failure_reason=exc.code,
-                        completed_at=timezone.now(), updated_at=timezone.now())
-            )
-            if changed:
-                OutboxEvent.objects.create(
-                    event_type="TransferFailed", aggregate_id=str(transfer_id),
-                    payload=_event_payload(Transfer.objects.get(id=transfer_id)),
-                )
-                logger.warning("transfer failed transfer_id=%s reason=%s", transfer_id, exc.code)
+        if _fail_transfer(transfer_id, exc.code):
+            logger.warning("transfer failed transfer_id=%s reason=%s", transfer_id, exc.code)
     return Transfer.objects.get(id=transfer_id)

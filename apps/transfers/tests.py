@@ -489,3 +489,26 @@ def test_sweeper_recovers_crashed_processing_transfer(celery_eager):
     assert transfer.status == Transfer.Status.COMPLETED
     assert transfer.ledger_transaction_id is not None
     assert _balance(sender) == 700
+
+
+@pytest.mark.django_db
+def test_process_transfer_task_dead_letters_poison_message(celery_eager, monkeypatch):
+    """An unexpected (infra) error that never clears → retries exhausted → terminal FAILED, not a loop."""
+    from apps.transfers.tasks import process_transfer_task
+
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
+                                    currency="AED", idempotency_key="poison-key")
+
+    def boom(_tid):
+        raise RuntimeError("db exploded")
+
+    monkeypatch.setattr("apps.transfers.tasks.process_transfer", boom)
+    monkeypatch.setattr(process_transfer_task, "max_retries", 0)  # exhaust immediately
+
+    process_transfer_task.delay(str(transfer.id))
+
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.FAILED
+    assert transfer.failure_reason == "processing_error"

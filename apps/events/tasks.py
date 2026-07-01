@@ -1,18 +1,23 @@
+import logging
 from datetime import timedelta
 
 from celery import shared_task
+from django.conf import settings
 from django.utils import timezone
 
 from apps.events.models import OutboxEvent
 
+logger = logging.getLogger("wallet.events")
 RELAY_BATCH = 100
 
 
 @shared_task
 def relay_outbox():
-    """Publish PENDING outbox events: TransferRequested → enqueue the worker; others → mark PUBLISHED."""
+    """Publish PENDING outbox events: TransferRequested → enqueue the worker; others → mark PUBLISHED.
+    A repeatedly failing event backs off, then dead-letters (DEAD) after OUTBOX_MAX_ATTEMPTS."""
     from apps.transfers.tasks import process_transfer_task  # lazy: avoid load-time app coupling
 
+    max_attempts = settings.OUTBOX_MAX_ATTEMPTS
     now = timezone.now()
     events = list(
         OutboxEvent.objects.filter(status=OutboxEvent.Status.PENDING, available_at__lte=now)
@@ -29,6 +34,12 @@ def relay_outbox():
             published += 1
         except Exception:
             event.attempts += 1
-            event.available_at = timezone.now() + timedelta(seconds=min(300, 30 * event.attempts))
-            event.save(update_fields=["attempts", "available_at"])
+            if event.attempts >= max_attempts:
+                event.status = OutboxEvent.Status.DEAD  # give up → stop retrying, alert, manual replay
+                event.save(update_fields=["attempts", "status"])
+                logger.error("outbox event dead-lettered event_id=%s type=%s attempts=%s",
+                             event.event_id, event.event_type, event.attempts)
+            else:
+                event.available_at = timezone.now() + timedelta(seconds=min(300, 30 * event.attempts))
+                event.save(update_fields=["attempts", "available_at"])
     return published

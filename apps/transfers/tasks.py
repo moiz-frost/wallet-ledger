@@ -5,15 +5,22 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.transfers.models import Transfer
-from apps.transfers.services import process_transfer
+from apps.transfers.services import dead_letter_transfer, process_transfer
 
 STUCK_AFTER_SECONDS = 120
 
 
-@shared_task
-def process_transfer_task(transfer_id):
-    """Process one transfer. Idempotent — safe to redeliver (acks_late + visibility timeout)."""
-    process_transfer(str(transfer_id))
+@shared_task(bind=True, max_retries=5)
+def process_transfer_task(self, transfer_id):
+    """Process one transfer. Domain outcomes are terminal inside process_transfer; an unexpected
+    (infra) error is retried with backoff, then dead-lettered to FAILED so it can't loop forever."""
+    try:
+        process_transfer(str(transfer_id))
+    except Exception as exc:
+        if self.request.retries >= self.max_retries:
+            dead_letter_transfer(str(transfer_id))  # give up → terminal, alert
+            return
+        raise self.retry(exc=exc, countdown=min(60, 2 ** self.request.retries))
 
 
 @shared_task

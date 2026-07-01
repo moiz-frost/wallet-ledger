@@ -192,6 +192,7 @@ CELERY_TASK_IGNORE_RESULT = True           # no result backend — all state liv
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False    # keep Django LOGGING (structured + correlation id) in the worker
 CELERY_WORKER_SEND_TASK_EVENTS = True       # emit task events so Flower can observe the pipeline live
 CELERY_TASK_SEND_SENT_EVENT = True
+OUTBOX_MAX_ATTEMPTS = env.int("OUTBOX_MAX_ATTEMPTS", default=10)  # relay give-up → dead-letter
 CELERY_TASK_ACKS_LATE = True               # ack only after the task returns → redelivery on crash
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1      # one transfer at a time per worker process

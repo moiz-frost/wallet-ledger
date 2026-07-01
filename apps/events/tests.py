@@ -74,3 +74,38 @@ def test_relay_skips_already_published():
         published = relay_outbox()
     delay.assert_not_called()
     assert published == 0
+
+
+# --- outbox dead-letter --------------------------------------------------------
+
+@pytest.mark.django_db
+def test_relay_dead_letters_after_max_attempts(settings):
+    settings.OUTBOX_MAX_ATTEMPTS = 3
+    event = OutboxEventFactory(event_type="TransferRequested", payload={"transfer_id": "abc"}, attempts=2)
+    with patch("apps.transfers.tasks.process_transfer_task.delay", side_effect=RuntimeError("boom")):
+        relay_outbox()
+    event.refresh_from_db()
+    assert event.status == OutboxEvent.Status.DEAD
+    assert event.attempts == 3
+
+
+@pytest.mark.django_db
+def test_relay_backs_off_below_cap(settings):
+    settings.OUTBOX_MAX_ATTEMPTS = 5
+    event = OutboxEventFactory(event_type="TransferRequested", payload={"transfer_id": "abc"}, attempts=0)
+    with patch("apps.transfers.tasks.process_transfer_task.delay", side_effect=RuntimeError("boom")):
+        relay_outbox()
+    event.refresh_from_db()
+    assert event.status == OutboxEvent.Status.PENDING
+    assert event.attempts == 1
+
+
+@pytest.mark.django_db
+def test_replay_dead_events_resets_to_pending():
+    from django.core.management import call_command
+
+    event = OutboxEventFactory(event_type="TransferRequested", status=OutboxEvent.Status.DEAD, attempts=10)
+    call_command("replay_dead_events")
+    event.refresh_from_db()
+    assert event.status == OutboxEvent.Status.PENDING
+    assert event.attempts == 0
