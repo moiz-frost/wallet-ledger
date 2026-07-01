@@ -52,9 +52,14 @@ def test_valid_owner_type_pairings_pass():
 # --- API: balance + ledger -----------------------------------------------------
 
 @pytest.fixture
-def api_client():
+def api_user():
+    return get_user_model().objects.create(username="acctester")
+
+
+@pytest.fixture
+def api_client(api_user):
     client = APIClient()
-    client.force_authenticate(user=get_user_model().objects.create(username="acctester"))
+    client.force_authenticate(user=api_user)
     return client
 
 
@@ -65,9 +70,9 @@ def _fund(account, amount):
 
 
 @pytest.mark.django_db
-def test_api_account_balance(api_client):
-    user = AccountFactory(account_id="alice")
-    _fund(user, 500)
+def test_api_account_balance(api_client, api_user):
+    account = AccountFactory(account_id="alice", owner=api_user)
+    _fund(account, 500)
     resp = api_client.get("/api/v1/accounts/alice/balance/")
     assert resp.status_code == 200
     data = resp.json()["data"]
@@ -77,9 +82,9 @@ def test_api_account_balance(api_client):
 
 
 @pytest.mark.django_db
-def test_api_account_ledger(api_client):
-    user = AccountFactory(account_id="bob")
-    _fund(user, 500)
+def test_api_account_ledger(api_client, api_user):
+    account = AccountFactory(account_id="bob", owner=api_user)
+    _fund(account, 500)
     resp = api_client.get("/api/v1/accounts/bob/ledger/")
     assert resp.status_code == 200
     rows = resp.json()["data"]
@@ -87,6 +92,14 @@ def test_api_account_ledger(api_client):
     assert rows[0]["direction"] == "CREDIT"
     assert rows[0]["balance_after"] == 500
     assert rows[0]["reference"] == "tp"
+
+
+@pytest.mark.django_db
+def test_api_cannot_view_others_account(api_client):
+    AccountFactory(account_id="carol")  # owned by someone else
+    resp = api_client.get("/api/v1/accounts/carol/balance/")
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "forbidden"
 
 
 @pytest.mark.django_db

@@ -1,5 +1,5 @@
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -20,6 +20,8 @@ def _account_or_404(account_id):
 @permission_classes([IsAuthenticated])
 def account_balance(request, account_id):
     account = _account_or_404(account_id)
+    if account.owner_id != request.user.id:
+        raise PermissionDenied("You do not own this account.")
     last = LedgerEntry.objects.filter(account=account).order_by("-id").first()
     return Response({
         "account_id": account.account_id,
@@ -33,6 +35,8 @@ def account_balance(request, account_id):
 @permission_classes([IsAuthenticated])
 def account_ledger(request, account_id):
     account = _account_or_404(account_id)
+    if account.owner_id != request.user.id:
+        raise PermissionDenied("You do not own this account.")
     entries = LedgerEntry.objects.filter(account=account).order_by("-id")[:LEDGER_PAGE]
     return Response([
         {

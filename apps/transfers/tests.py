@@ -249,9 +249,14 @@ def test_end_to_end_initiate_relay_process(celery_eager):
 # --- API: POST /transfers, GET /transfers/{id} ---------------------------------
 
 @pytest.fixture
-def api_client():
+def api_user():
+    return get_user_model().objects.create(username="apitester")
+
+
+@pytest.fixture
+def api_client(api_user):
     client = APIClient()
-    client.force_authenticate(user=get_user_model().objects.create(username="apitester"))
+    client.force_authenticate(user=api_user)
     return client
 
 
@@ -261,8 +266,8 @@ def _post_body(sender, receiver, amount=300):
 
 
 @pytest.mark.django_db
-def test_api_post_transfer_returns_202(api_client):
-    sender, receiver = AccountFactory(), AccountFactory()
+def test_api_post_transfer_returns_202(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)
     resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver),
                            format="json", HTTP_IDEMPOTENCY_KEY="k1")
@@ -271,8 +276,8 @@ def test_api_post_transfer_returns_202(api_client):
 
 
 @pytest.mark.django_db
-def test_api_post_transfer_missing_idempotency_key_400(api_client):
-    sender, receiver = AccountFactory(), AccountFactory()
+def test_api_post_transfer_missing_idempotency_key_400(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)
     resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver), format="json")
     assert resp.status_code == 400
@@ -280,8 +285,8 @@ def test_api_post_transfer_missing_idempotency_key_400(api_client):
 
 
 @pytest.mark.django_db
-def test_api_post_transfer_duplicate_key_replays_200(api_client):
-    sender, receiver = AccountFactory(), AccountFactory()
+def test_api_post_transfer_duplicate_key_replays_200(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)
     body = _post_body(sender, receiver)
     r1 = api_client.post("/api/v1/transfers/", body, format="json", HTTP_IDEMPOTENCY_KEY="k1")
@@ -292,8 +297,8 @@ def test_api_post_transfer_duplicate_key_replays_200(api_client):
 
 
 @pytest.mark.django_db
-def test_api_post_transfer_insufficient_422(api_client):
-    sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
+def test_api_post_transfer_insufficient_422(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()  # sender balance 0
     resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
                            format="json", HTTP_IDEMPOTENCY_KEY="k1")
     assert resp.status_code == 422
@@ -301,8 +306,18 @@ def test_api_post_transfer_insufficient_422(api_client):
 
 
 @pytest.mark.django_db
-def test_api_get_transfer_detail(api_client):
-    sender, receiver = AccountFactory(), AccountFactory()
+def test_api_cannot_transfer_from_unowned_account(api_client):
+    sender, receiver = AccountFactory(), AccountFactory()  # sender owned by someone else
+    _fund(sender, 1000)
+    resp = api_client.post("/api/v1/transfers/", _post_body(sender, receiver),
+                           format="json", HTTP_IDEMPOTENCY_KEY="k1")
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "forbidden"
+
+
+@pytest.mark.django_db
+def test_api_get_transfer_detail(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
                                     currency="AED", idempotency_key="k1")

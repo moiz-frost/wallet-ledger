@@ -1,6 +1,6 @@
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.exceptions import NotFound, ParseError
+from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -27,6 +27,8 @@ def create_transfer(request):
     serializer.is_valid(raise_exception=True)  # → 422 validation_error
     data = serializer.validated_data
     sender = _account_or_404(data["sender_account_id"])
+    if sender.owner_id != request.user.id:
+        raise PermissionDenied("You do not own the sender account.")
     receiver = _account_or_404(data["receiver_account_id"])
     transfer, created = initiate_transfer(
         sender=sender, receiver=receiver, amount_minor=data["amount_minor"],
@@ -39,7 +41,9 @@ def create_transfer(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def transfer_detail(request, id):
-    transfer = Transfer.objects.filter(id=id).first()
+    transfer = Transfer.objects.select_related("sender", "receiver").filter(id=id).first()
     if transfer is None:
         raise NotFound("Transfer not found.")
+    if request.user.id not in (transfer.sender.owner_id, transfer.receiver.owner_id):
+        raise PermissionDenied("You are not a party to this transfer.")
     return Response(TransferSerializer(transfer).data)

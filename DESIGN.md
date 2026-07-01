@@ -259,8 +259,9 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 
 **Security**
 - **Auth:** token auth on every endpoint (the brief's "simple API key/token").
-- **Authorization:** a caller may only transfer **from accounts they own** (`owner_id`) — prevents
-  IDOR; the sender is never trusted from the client.
+- **Authorization (enforced in the views):** a caller may only transfer **from accounts they own**
+  (`owner_id` → 403), may only read the balance/ledger of their **own** accounts, and may only view a
+  transfer they are **party to** — prevents IDOR; the sender is never trusted from the client.
 - **Input validation:** DRF serializers at the boundary reject unknown/invalid fields before any
   business logic; `amount_minor > 0`; same-currency only (`request == sender == receiver` currency);
   the `Idempotency-Key` header is required on `POST /transfers`. Validation failures return a
