@@ -1,4 +1,7 @@
+import threading
+
 import pytest
+from django.db import connection
 
 from apps.accounts.factories import AccountFactory
 from apps.common.exceptions import InsufficientFundsError, RuleViolationError
@@ -13,13 +16,20 @@ def _balance(account):
     return last.balance_after if last else 0
 
 
+def _topup(account, amount):
+    system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=account, amount_minor=amount)
+
+
 # --- model: structure only (thin, no self-validation) --------------------------
 
 @pytest.mark.django_db
 def test_can_post_an_entry():
     entry = LedgerEntryFactory()
     assert entry.pk is not None
-    assert entry.balance_after == 100
+    # Round-trips as persisted (not a re-assert of the factory default).
+    assert LedgerEntry.objects.get(pk=entry.pk).reference == entry.reference
 
 
 # --- validators: pure, no DB ---------------------------------------------------
@@ -55,7 +65,6 @@ def test_posts_balanced_double_entry():
                       debit_account=system, credit_account=sender, amount_minor=1000)
     debit, credit = post_double_entry(reference="txf_1", kind=LedgerEntry.Kind.TRANSFER,
                                       debit_account=sender, credit_account=receiver, amount_minor=300)
-    # Both legs share the transaction, and each carries the correct direction + per-leg balance.
     assert debit.transaction_id == credit.transaction_id
     assert debit.direction == LedgerEntry.Direction.DEBIT
     assert credit.direction == LedgerEntry.Direction.CREDIT
@@ -65,6 +74,29 @@ def test_posts_balanced_double_entry():
     assert credit.balance_after == 300
     assert _balance(sender) == 700
     assert _balance(receiver) == 300
+
+
+# --- no-overdraft boundaries ---------------------------------------------------
+
+@pytest.mark.django_db
+def test_debit_to_exact_zero_succeeds():
+    sender = AccountFactory()
+    receiver = AccountFactory()
+    _topup(sender, 1000)
+    post_double_entry(reference="txf", kind=LedgerEntry.Kind.TRANSFER,
+                      debit_account=sender, credit_account=receiver, amount_minor=1000)
+    assert _balance(sender) == 0  # draining to exactly zero is allowed
+
+
+@pytest.mark.django_db
+def test_debit_over_balance_by_one_raises_with_shortfall():
+    sender = AccountFactory()
+    receiver = AccountFactory()
+    _topup(sender, 1000)
+    with pytest.raises(InsufficientFundsError) as exc:
+        post_double_entry(reference="txf", kind=LedgerEntry.Kind.TRANSFER,
+                          debit_account=sender, credit_account=receiver, amount_minor=1001)
+    assert exc.value.details["shortfall_minor"] == 1
 
 
 @pytest.mark.django_db
@@ -81,11 +113,9 @@ def test_insufficient_funds_raises_before_any_write():
 @pytest.mark.django_db
 def test_partial_double_entry_rolls_back(monkeypatch):
     # Force the credit leg to fail AFTER the debit leg is written; @transaction.atomic must undo both.
-    system = AccountFactory(system=True, account_id="clearing")
     sender = AccountFactory()
     receiver = AccountFactory()
-    post_double_entry(reference="tp_2", kind=LedgerEntry.Kind.TOPUP,
-                      debit_account=system, credit_account=sender, amount_minor=1000)
+    _topup(sender, 1000)
     before = LedgerEntry.objects.count()
 
     real_create = LedgerEntry.objects.create
@@ -130,6 +160,44 @@ def test_same_account_rejected():
                           debit_account=account, credit_account=account, amount_minor=100)
 
 
+# --- concurrency: the select_for_update lock must prevent double-spend ----------
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_debits_cannot_double_spend():
+    """Two concurrent debits of the full balance: exactly one succeeds, balance never goes negative."""
+    system = AccountFactory(system=True, account_id="clearing")
+    sender = AccountFactory()
+    r1 = AccountFactory()
+    r2 = AccountFactory()
+    post_double_entry(reference="tp", kind=LedgerEntry.Kind.TOPUP,
+                      debit_account=system, credit_account=sender, amount_minor=100)
+
+    results = []
+    start = threading.Barrier(2)
+
+    def worker(receiver, ref):
+        start.wait()  # release both threads together to maximise contention
+        try:
+            post_double_entry(reference=ref, kind=LedgerEntry.Kind.TRANSFER,
+                              debit_account=sender, credit_account=receiver, amount_minor=100)
+            results.append("ok")
+        except InsufficientFundsError:
+            results.append("insufficient")
+        finally:
+            connection.close()  # each thread has its own connection
+
+    threads = [
+        threading.Thread(target=worker, args=(r1, "a")),
+        threading.Thread(target=worker, args=(r2, "b")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(results) == ["insufficient", "ok"]  # exactly one won the lock
+    assert _balance(sender) == 0  # no double-spend, never negative
+
+
 # Note: append-only is enforced by service discipline (this is the only writer) + a restricted
-# prod DB role (REVOKE UPDATE, DELETE). True concurrency (select_for_update under real races) is
-# covered later with a transactional test. See AGENTS.md §4,§6 / DESIGN.md §8.
+# prod DB role (REVOKE UPDATE, DELETE). See AGENTS.md §4,§6 / DESIGN.md §8.
