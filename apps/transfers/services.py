@@ -1,14 +1,7 @@
-"""Transfer orchestration.
-
-- initiate_transfer: synchronous accept path — domain pre-checks + a fast (advisory) balance check,
-  then Transfer(PENDING) + TransferRequested outbox event in ONE transaction. Duplicate
-  idempotency_key replays the existing transfer.
-- process_transfer: worker path — claim PENDING→PROCESSING, then post the ledger and finalise
-  COMPLETED/FAILED with a matching outbox event. Idempotent under redelivery via the transfer row
-  lock + the `ledger_transaction_id` marker.
-"""
+"""Transfer orchestration: initiate_transfer (sync accept) and process_transfer (worker)."""
 
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from apps.common.exceptions import DomainError, InsufficientFundsError
@@ -75,46 +68,51 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
 
 
 def process_transfer(transfer_id):
-    """Worker path (idempotent). Claim → post → finalise."""
-    # txn1 — claim PENDING→PROCESSING (observable; a stuck PROCESSING is recoverable by the sweeper).
-    with transaction.atomic():
-        transfer = Transfer.objects.select_for_update().get(id=transfer_id)
-        if transfer.ledger_transaction_id is not None or transfer.status == Transfer.Status.FAILED:
-            return transfer  # already finalised → no-op
-        if transfer.status == Transfer.Status.PENDING:
-            transfer.status = Transfer.Status.PROCESSING
-            transfer.processing_started_at = timezone.now()
-            transfer.attempts += 1
-            transfer.save(update_fields=["status", "processing_started_at", "attempts", "updated_at"])
+    """Worker path — idempotent: exactly-once posting via UNIQUE(reference, direction); failures
+    deduped by a compare-and-set on status."""
+    transfer = Transfer.objects.get(id=transfer_id)
+    if transfer.status in (Transfer.Status.COMPLETED, Transfer.Status.FAILED):
+        return transfer  # already finalised → no-op
 
-    # txn2 — post to the ledger and finalise.
-    with transaction.atomic():
-        transfer = Transfer.objects.select_for_update().get(id=transfer_id)
-        if transfer.ledger_transaction_id is not None:
-            return transfer  # a concurrent delivery already posted → no double-post
-        try:
+    # Best-effort claim for observability + sweeper recovery (only the first delivery flips PENDING).
+    Transfer.objects.filter(id=transfer_id, status=Transfer.Status.PENDING).update(
+        status=Transfer.Status.PROCESSING, processing_started_at=timezone.now(),
+        attempts=F("attempts") + 1, updated_at=timezone.now(),
+    )
+
+    try:
+        with transaction.atomic():
             debit, _ = post_double_entry(
-                reference=str(transfer.id), kind=LedgerEntry.Kind.TRANSFER,
+                reference=str(transfer_id), kind=LedgerEntry.Kind.TRANSFER,
                 debit_account=transfer.sender, credit_account=transfer.receiver,
                 amount_minor=transfer.amount_minor, require_active=True,
             )
-        except DomainError as exc:
-            transfer.status = Transfer.Status.FAILED
-            transfer.failure_reason = exc.code
+            # We won the insert → finalise atomically with the posting.
+            transfer.status = Transfer.Status.COMPLETED
+            transfer.ledger_transaction_id = debit.transaction_id
             transfer.completed_at = timezone.now()
-            transfer.save(update_fields=["status", "failure_reason", "completed_at", "updated_at"])
+            transfer.save(update_fields=["status", "ledger_transaction_id", "completed_at", "updated_at"])
             OutboxEvent.objects.create(
-                event_type="TransferFailed", aggregate_id=str(transfer.id),
+                event_type="TransferCompleted", aggregate_id=str(transfer_id),
                 payload=_event_payload(transfer),
             )
-            return transfer
-
-        transfer.status = Transfer.Status.COMPLETED
-        transfer.ledger_transaction_id = debit.transaction_id
-        transfer.completed_at = timezone.now()
-        transfer.save(update_fields=["status", "ledger_transaction_id", "completed_at", "updated_at"])
-        OutboxEvent.objects.create(
-            event_type="TransferCompleted", aggregate_id=str(transfer.id),
-            payload=_event_payload(transfer),
-        )
-        return transfer
+    except IntegrityError:
+        # A duplicate delivery already posted this transfer (UNIQUE(reference, direction)) → no-op.
+        if LedgerEntry.objects.filter(reference=str(transfer_id)).exists():
+            return Transfer.objects.get(id=transfer_id)
+        raise  # a different integrity error — let it propagate so the task retries
+    except DomainError as exc:
+        # No ledger row was written (e.g. insufficient funds) → fail exactly once via compare-and-set.
+        with transaction.atomic():
+            changed = (
+                Transfer.objects.filter(id=transfer_id)
+                .exclude(status__in=[Transfer.Status.COMPLETED, Transfer.Status.FAILED])
+                .update(status=Transfer.Status.FAILED, failure_reason=exc.code,
+                        completed_at=timezone.now(), updated_at=timezone.now())
+            )
+            if changed:
+                OutboxEvent.objects.create(
+                    event_type="TransferFailed", aggregate_id=str(transfer_id),
+                    payload=_event_payload(Transfer.objects.get(id=transfer_id)),
+                )
+    return Transfer.objects.get(id=transfer_id)

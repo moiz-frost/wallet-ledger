@@ -262,8 +262,12 @@ Runs on **Celery + Redis** (Redis is the broker):
   yet and are marked `PUBLISHED` as audit records.
 - **Worker** — `process_transfer_task` → `process_transfer` (`apps/transfers/services.py`): claim
   `PENDING→PROCESSING`, post, finalise `COMPLETED`/`FAILED` + emit the matching outbox event.
-  **Idempotency is the transfer row lock + the `ledger_transaction_id` marker** — the worker does
-  **not** use the inbox.
+  **Exactly-once is ledger-level idempotency** — `UNIQUE(reference, direction)` on `ledger_entries`
+  makes the posting exactly-once (a duplicate delivery's insert raises `IntegrityError` → no-op); the
+  failure path (no ledger row to dedup) is deduped by a compare-and-set on the transfer status. **No
+  transfer-row lock** — the DB constraint elects the single winner, the same idea as the API idempotency
+  key one layer down. The account row lock (in `post_double_entry`) still serializes overspend. The
+  worker does **not** use the inbox.
 - **Sweeper** — `sweep_stuck_transfers` (`apps/transfers/tasks.py`), a beat task every 60s. Re-enqueues
   transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold
   (worker-crash / lost-task backstop). Safe because `process_transfer` is idempotent.

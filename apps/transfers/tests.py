@@ -1,10 +1,11 @@
+import threading
 import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -313,3 +314,64 @@ def test_api_requires_authentication():
     resp = APIClient().post("/api/v1/transfers/", {}, format="json", HTTP_IDEMPOTENCY_KEY="k1")
     assert resp.status_code == 401
     assert resp.json()["error"]["code"] == "unauthorized"
+
+
+# --- concurrency: the same transfer delivered to two workers at once -----------
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_double_process_posts_once():
+    """Two workers process the same transfer simultaneously → exactly one posting + one event."""
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    tid = str(transfer.id)
+
+    start = threading.Barrier(2)
+
+    def worker():
+        start.wait()
+        try:
+            process_transfer(tid)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.COMPLETED
+    assert LedgerEntry.objects.filter(reference=tid).count() == 2   # one DEBIT + one CREDIT, not four
+    assert OutboxEvent.objects.filter(event_type="TransferCompleted", aggregate_id=tid).count() == 1
+    assert _balance(sender) == 700 and _balance(receiver) == 300
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_double_process_fails_once():
+    """Two workers process the same UNfunded transfer at once → exactly one TransferFailed event."""
+    sender, receiver = AccountFactory(), AccountFactory()  # sender has no funds
+    transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=300, currency="AED")
+    tid = str(transfer.id)
+
+    start = threading.Barrier(2)
+
+    def worker():
+        start.wait()
+        try:
+            process_transfer(tid)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.FAILED
+    assert LedgerEntry.objects.filter(reference=tid).count() == 0
+    assert OutboxEvent.objects.filter(event_type="TransferFailed", aggregate_id=tid).count() == 1

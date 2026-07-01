@@ -1,7 +1,7 @@
 import threading
 
 import pytest
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 
 from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
@@ -31,6 +31,15 @@ def test_can_post_an_entry():
     assert entry.pk is not None
     # Round-trips as persisted (not a re-assert of the factory default).
     assert LedgerEntry.objects.get(pk=entry.pk).reference == entry.reference
+
+
+@pytest.mark.django_db
+def test_duplicate_reference_direction_rejected():
+    # Ledger-level idempotency: a second leg with the same (reference, direction) is refused.
+    account = AccountFactory()
+    LedgerEntryFactory(account=account, reference="dup", direction=LedgerEntry.Direction.DEBIT)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LedgerEntryFactory(account=account, reference="dup", direction=LedgerEntry.Direction.DEBIT)
 
 
 # --- validators: pure, no DB ---------------------------------------------------

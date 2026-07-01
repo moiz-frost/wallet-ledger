@@ -100,8 +100,10 @@ and reusable by the worker.
 
 **DB constraints are deliberately minimal** (for write throughput, simpler dumps, and shard-friendliness):
 the *only* DB constraints are the idempotency/dedup uniques — `UNIQUE(sender_account_id, idempotency_key)`
-(transfer idempotency) and `UNIQUE(reverses_transfer_id)` (one reversal per transfer), which are
-concurrency primitives that can't be enforced safely in app code. FKs use `db_constraint=False`, and
+(transfer idempotency), `UNIQUE(reverses_transfer_id)` (one reversal per transfer), and
+`UNIQUE(reference, direction)` on `ledger_entries` (ledger-level idempotency — makes a posting
+exactly-once so a redelivered worker job can't double-post). All three are concurrency primitives that
+can't be enforced safely in app code. FKs use `db_constraint=False`, and
 models stay thin (structure only). All other value/integrity rules are enforced in app code: row-local
 invariants (amount > 0, owner↔type) in pure validators (`apps/*/validators.py`) invoked by the service,
 and stateful rules (no-overdraft for USER under the row lock, unique `account_id`) in the service.
@@ -246,7 +248,7 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 - **Inbox is scaffolding, not yet consumed:** `inbox_events` (composite `(event_id, consumer)` PK)
   exists so future **downstream consumers** (notifications, reporting) can dedup redelivered events; no
   consumer is wired today, so the table is unused at runtime. The transfer worker's own idempotency is
-  the transfer row lock + `ledger_transaction_id` marker, not the inbox.
+  ledger-level idempotency (`UNIQUE(reference, direction)`), not the inbox.
 - **Real-time updates (future UI):** clients currently **poll** `GET /transfers/{id}`. For a UI, add
   **Server-Sent Events (SSE)** — a stream endpoint pushing `PENDING→COMPLETED/FAILED` transitions as they
   occur (fed from the outbox events / a Redis pub-sub channel), so the client updates without polling.
@@ -266,13 +268,15 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 - **Rate limiting / abuse prevention:** DRF throttling (Redis-backed), a tighter scope on the money
   endpoints, keyed on the verified token plus a per-IP backstop.
 
-**Idempotency strategy** — three boundaries, three guards:
+**Idempotency strategy** — the same "unique key + insert-or-replay" idea applied at every boundary:
 1. *Client → API:* the client-supplied `Idempotency-Key` (header) + `UNIQUE(sender, idempotency_key)`;
    a duplicate **replays** the original transfer (no double-create).
-2. *Bus → consumer:* `inbox_events` composite PK `(event_id, consumer)` — re-delivery is a no-op. This
-   is **scaffolding for future downstream consumers** (see §6); the transfer worker itself dedups via the
-   transfer row lock + `ledger_transaction_id`.
-3. *Reverse:* `UNIQUE(reverses_transfer_id)` — at most one reversal per transfer.
+2. *Queue → worker:* `UNIQUE(reference, direction)` on `ledger_entries` — a redelivered job's insert
+   raises `IntegrityError` → no-op, so a posting is exactly-once (no transfer-row lock needed). The
+   failure path (no ledger row) is deduped by a compare-and-set on the transfer status.
+3. *Bus → downstream consumer:* `inbox_events` composite PK `(event_id, consumer)` — re-delivery is a
+   no-op. **Scaffolding for future consumers** (see §6); not used by the transfer worker itself.
+4. *Reverse:* `UNIQUE(reverses_transfer_id)` — at most one reversal per transfer.
 
 **Audit design** — the immutable `ledger_entries` (the financial record: what/when, debit/credit,
 counterparty) plus the append-only `outbox_events` (the process record: every state-change event with

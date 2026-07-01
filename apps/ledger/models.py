@@ -4,15 +4,7 @@ from django.db import models
 
 
 class LedgerEntry(models.Model):
-    """Immutable, append-only double-entry posting. Account balance is derived from these rows.
-
-    The model is intentionally thin — structure only, no guards. Rows are never updated or
-    deleted; corrections are new compensating entries (REVERSAL). Append-only is enforced by
-    (a) service discipline — only the posting service inserts, nothing updates/deletes — and
-    (b) in production, a restricted DB role (REVOKE UPDATE, DELETE). Value/balance rules
-    (amount > 0 via apps/ledger/validators.py; no-overdraft in the posting service under the
-    account row lock) live in app code, not on the model — see AGENTS.md §4 / DESIGN.md §8.
-    """
+    """Immutable, append-only double-entry posting; balance is derived from these rows."""
 
     class Direction(models.TextChoices):
         DEBIT = "DEBIT", "Debit"
@@ -43,10 +35,15 @@ class LedgerEntry(models.Model):
 
     class Meta:
         db_table = "ledger_entries"
+        constraints = [
+            # Ledger-level idempotency: one DEBIT + one CREDIT per reference (exactly-once posting).
+            models.UniqueConstraint(
+                fields=["reference", "direction"], name="uq_ledger_reference_direction"
+            ),
+        ]
         indexes = [
             models.Index(fields=["account", "-id"], name="ledger_account_latest"),
             models.Index(fields=["transaction_id"], name="ledger_txn"),
-            models.Index(fields=["reference"], name="ledger_reference"),
         ]
 
     def __str__(self):
