@@ -145,7 +145,15 @@ REST_FRAMEWORK = {
     # Standard {data}/{error} envelope: success wrapped by the renderer above,
     # errors shaped by this handler (AGENTS.md §15).
     "EXCEPTION_HANDLER": "apps.common.exceptions.exception_handler",
-    "DEFAULT_THROTTLE_RATES": {"transfers": env("TRANSFERS_THROTTLE_RATE", default="60/min")},
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "transfers": env("TRANSFERS_THROTTLE_RATE", default="60/min"),  # tight scope on the money endpoint
+        "anon": env("ANON_THROTTLE_RATE", default="30/min"),   # baseline on unauthenticated requests
+        "user": env("USER_THROTTLE_RATE", default="240/min"),  # baseline on authenticated reads
+    },
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 

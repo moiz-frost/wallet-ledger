@@ -41,14 +41,20 @@ def reconcile():
             f"(credits={row['credits']}, debits={row['debits']})"
         )
 
-    # 3. System-wide: total credits == total debits (no money created or destroyed).
-    totals = LedgerEntry.objects.aggregate(
-        credits=Coalesce(Sum("amount_minor", filter=Q(direction=D.CREDIT)), 0),
-        debits=Coalesce(Sum("amount_minor", filter=Q(direction=D.DEBIT)), 0),
+    # 3. System-wide, per currency: total credits == total debits (no money created or destroyed).
+    #    Grouped by currency so a broken multi-currency book can't net to zero by coincidence.
+    per_currency = (
+        LedgerEntry.objects.values("currency")
+        .annotate(
+            credits=Coalesce(Sum("amount_minor", filter=Q(direction=D.CREDIT)), 0),
+            debits=Coalesce(Sum("amount_minor", filter=Q(direction=D.DEBIT)), 0),
+        )
+        .exclude(credits=F("debits"))
     )
-    if totals["credits"] != totals["debits"]:
+    for row in per_currency:
         violations.append(
-            f"system-wide not zero-sum (credits={totals['credits']}, debits={totals['debits']})"
+            f"system-wide not zero-sum for {row['currency']} "
+            f"(credits={row['credits']}, debits={row['debits']})"
         )
 
     return violations

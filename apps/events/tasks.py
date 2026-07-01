@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from celery import shared_task
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from apps.events.models import OutboxEvent
@@ -19,27 +20,30 @@ def relay_outbox():
 
     max_attempts = settings.OUTBOX_MAX_ATTEMPTS
     now = timezone.now()
-    events = list(
-        OutboxEvent.objects.filter(status=OutboxEvent.Status.PENDING, available_at__lte=now)
-        .order_by("id")[:RELAY_BATCH]
-    )
     published = 0
-    for event in events:
-        try:
-            if event.event_type == "TransferRequested":
-                process_transfer_task.delay(event.payload["transfer_id"])
-            event.status = OutboxEvent.Status.PUBLISHED
-            event.published_at = timezone.now()
-            event.save(update_fields=["status", "published_at"])
-            published += 1
-        except Exception:
-            event.attempts += 1
-            if event.attempts >= max_attempts:
-                event.status = OutboxEvent.Status.DEAD  # give up → stop retrying, alert, manual replay
-                event.save(update_fields=["attempts", "status"])
-                logger.error("outbox event dead-lettered event_id=%s type=%s attempts=%s",
-                             event.event_id, event.event_type, event.attempts)
-            else:
-                event.available_at = timezone.now() + timedelta(seconds=min(300, 30 * event.attempts))
-                event.save(update_fields=["attempts", "available_at"])
+    # Lock the batch (skip_locked) so overlapping relay runs never publish the same row twice.
+    with transaction.atomic():
+        events = list(
+            OutboxEvent.objects.select_for_update(skip_locked=True)
+            .filter(status=OutboxEvent.Status.PENDING, available_at__lte=now)
+            .order_by("id")[:RELAY_BATCH]
+        )
+        for event in events:
+            try:
+                if event.event_type == "TransferRequested":
+                    process_transfer_task.delay(event.payload["transfer_id"])
+                event.status = OutboxEvent.Status.PUBLISHED
+                event.published_at = timezone.now()
+                event.save(update_fields=["status", "published_at"])
+                published += 1
+            except Exception:
+                event.attempts += 1
+                if event.attempts >= max_attempts:
+                    event.status = OutboxEvent.Status.DEAD  # give up → stop retrying, alert, replay
+                    event.save(update_fields=["attempts", "status"])
+                    logger.error("outbox event dead-lettered event_id=%s type=%s attempts=%s",
+                                 event.event_id, event.event_type, event.attempts)
+                else:
+                    event.available_at = timezone.now() + timedelta(seconds=min(300, 30 * event.attempts))
+                    event.save(update_fields=["attempts", "available_at"])
     return published

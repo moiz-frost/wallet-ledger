@@ -17,7 +17,7 @@ class Account(models.Model):
         CLOSED = "CLOSED", "Closed"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid7, editable=False)
-    account_id = models.CharField(max_length=64, db_index=True)  # public id; uniqueness enforced in app
+    account_id = models.CharField(max_length=64, unique=True)  # public id; DB-unique (dedup primitive)
     account_type = models.CharField(max_length=8, choices=Type.choices, default=Type.USER)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
