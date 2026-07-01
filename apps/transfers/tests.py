@@ -428,3 +428,49 @@ def test_ledger_stays_consistent_under_concurrent_transfers():
 
     assert reconcile() == []                              # balances consistent, zero-sum, no negative USER
     assert sum(_balance(a) for a in accounts) == 5000     # money only moved between users; none created/lost
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_same_idempotency_key_creates_one_transfer():
+    """Five concurrent requests with the SAME idempotency key → exactly one transfer; all replay it."""
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 10000)
+    ids = []
+    start = threading.Barrier(5)
+
+    def worker():
+        start.wait()
+        try:
+            transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
+                                            currency="AED", idempotency_key="same-key")
+            ids.append(str(transfer.id))
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert Transfer.objects.filter(sender=sender, idempotency_key="same-key").count() == 1
+    assert len(set(ids)) == 1  # all five got the same transfer id
+
+
+@pytest.mark.django_db
+def test_sweeper_recovers_crashed_processing_transfer(celery_eager):
+    """A transfer stuck PROCESSING (worker crashed before posting) is re-driven to COMPLETED."""
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    # Simulate a crash after the PENDING→PROCESSING claim but before posting, aged past the threshold.
+    Transfer.objects.filter(id=transfer.id).update(
+        status=Transfer.Status.PROCESSING, updated_at=timezone.now() - timedelta(seconds=600))
+
+    sweep_stuck_transfers()  # re-enqueues process_transfer_task (eager → runs inline)
+
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.COMPLETED
+    assert transfer.ledger_transaction_id is not None
+    assert _balance(sender) == 700
