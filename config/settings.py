@@ -168,4 +168,7 @@ CELERY_TASK_DEFAULT_QUEUE = "default"
 CELERY_TASK_ROUTES = {"apps.transfers.tasks.process_transfer_task": {"queue": "money"}}
 CELERY_BROKER_TRANSPORT_OPTIONS = {"visibility_timeout": 3600}  # unacked-task redelivery window
 CELERY_TIMEZONE = "UTC"
-# CELERY_BEAT_SCHEDULE (outbox relay + stuck-transfer sweeper) is added with those tasks.
+CELERY_BEAT_SCHEDULE = {
+    "relay-outbox": {"task": "apps.events.tasks.relay_outbox", "schedule": 5.0},
+    "sweep-stuck-transfers": {"task": "apps.transfers.tasks.sweep_stuck_transfers", "schedule": 60.0},
+}

@@ -1,10 +1,12 @@
 import uuid
+from unittest.mock import patch
 
 import pytest
 from django.db import IntegrityError, transaction
 
 from apps.events.factories import InboxEventFactory, OutboxEventFactory
 from apps.events.models import InboxEvent, OutboxEvent
+from apps.events.tasks import relay_outbox
 
 
 @pytest.mark.django_db
@@ -39,3 +41,36 @@ def test_inbox_dedup_via_plain_save():
     InboxEvent(event_id=eid, consumer="notifications").save()
     with pytest.raises(IntegrityError), transaction.atomic():
         InboxEvent(event_id=eid, consumer="notifications").save()
+
+
+# --- outbox relay --------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_relay_enqueues_transfer_requested_and_marks_published():
+    event = OutboxEventFactory(event_type="TransferRequested", payload={"transfer_id": "abc"})
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        published = relay_outbox()
+    delay.assert_called_once_with("abc")
+    event.refresh_from_db()
+    assert event.status == OutboxEvent.Status.PUBLISHED and event.published_at is not None
+    assert published == 1
+
+
+@pytest.mark.django_db
+def test_relay_marks_audit_only_events_published_without_enqueue():
+    event = OutboxEventFactory(event_type="TransferCompleted", payload={"transfer_id": "abc"})
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        relay_outbox()
+    delay.assert_not_called()
+    event.refresh_from_db()
+    assert event.status == OutboxEvent.Status.PUBLISHED
+
+
+@pytest.mark.django_db
+def test_relay_skips_already_published():
+    OutboxEventFactory(event_type="TransferRequested", payload={"transfer_id": "abc"},
+                       status=OutboxEvent.Status.PUBLISHED)
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        published = relay_outbox()
+    delay.assert_not_called()
+    assert published == 0

@@ -1,15 +1,22 @@
+import uuid
+from datetime import timedelta
+from unittest.mock import patch
+
 import pytest
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
 from apps.common.exceptions import InsufficientFundsError, RuleViolationError
 from apps.events.models import OutboxEvent
+from apps.events.tasks import relay_outbox
 from apps.ledger.models import LedgerEntry
 from apps.ledger.services import post_double_entry
 from apps.transfers.factories import TransferFactory
 from apps.transfers.models import Transfer
 from apps.transfers.services import initiate_transfer, process_transfer
+from apps.transfers.tasks import sweep_stuck_transfers
 from apps.transfers.validators import (
     check_accounts_active,
     check_currencies_match,
@@ -182,3 +189,53 @@ def test_process_fails_on_account_frozen_after_accept():
     assert transfer.status == Transfer.Status.FAILED
     assert transfer.failure_reason == "rule_violation"
     assert transfer.ledger_transaction_id is None
+
+
+# --- sweeper -------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_sweeper_reenqueues_stuck_processing():
+    t = TransferFactory(status=Transfer.Status.PROCESSING)
+    # updated_at is auto_now → age it via a raw update to look stuck.
+    Transfer.objects.filter(id=t.id).update(updated_at=timezone.now() - timedelta(seconds=600))
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        n = sweep_stuck_transfers()
+    delay.assert_called_once_with(str(t.id))
+    assert n == 1
+
+
+@pytest.mark.django_db
+def test_sweeper_ignores_recent_and_already_posted():
+    TransferFactory(status=Transfer.Status.PROCESSING)  # recent → skip
+    posted = TransferFactory(status=Transfer.Status.PROCESSING)
+    Transfer.objects.filter(id=posted.id).update(
+        ledger_transaction_id=uuid.uuid4(), updated_at=timezone.now() - timedelta(seconds=600),
+    )  # old but posted → skip
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        n = sweep_stuck_transfers()
+    delay.assert_not_called()
+    assert n == 0
+
+
+# --- end-to-end: initiate → relay → worker (eager) -----------------------------
+
+@pytest.fixture
+def celery_eager():
+    from config import celery_app
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = True
+    yield
+    celery_app.conf.task_always_eager = False
+    celery_app.conf.task_eager_propagates = False
+
+
+@pytest.mark.django_db
+def test_end_to_end_initiate_relay_process(celery_eager):
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                                    currency="AED", idempotency_key="k1")
+    relay_outbox()  # enqueues process_transfer_task, which runs eagerly
+    transfer.refresh_from_db()
+    assert transfer.status == Transfer.Status.COMPLETED
+    assert _balance(sender) == 700 and _balance(receiver) == 300
