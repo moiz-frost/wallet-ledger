@@ -221,7 +221,7 @@ with transaction.atomic():
 **Envelope on the bus:**
 ```json
 { "event_id": "E1", "type": "TransferRequested", "occurred_at": "...",
-  "aggregate_id": "txf_abc", "payload": { ... } }
+  "aggregate_id": "<transfer uuidv7>", "payload": { ... } }
 ```
 
 **Lifecycle:**
@@ -364,10 +364,12 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
   logic. `amount_minor > 0` is required; the `Idempotency-Key` header is required on `POST /transfers`.
 - **No trust on client input.** Amounts are integer minor units; reject unless
   `request.currency == sender.currency == receiver.currency` (same-currency only).
-- **Rate limiting / abuse prevention:** DRF throttling (`ScopedRateThrottle`, backed by the Redis cache)
-  — a tighter scope on the money endpoints (`POST /transfers`, `/topup`, `/reverse`), keyed on the auth
-  token plus a per-IP backstop, returning the `429 rate_limited` envelope. (Key on the verified token,
-  not an unverified JWT field — a forged `sub` must not dilute another user's limit.)
+- **Rate limiting / abuse prevention:** DRF throttling backed by the Redis cache. *Implemented:*
+  `TransfersRateThrottle` (a `UserRateThrottle` subclass, scope `transfers`, default 60/min, env-tunable
+  via `TRANSFERS_THROTTLE_RATE`) on `POST /transfers`, keyed on the authenticated user and returning the
+  `429 rate_limited` envelope (with `Retry-After`). (Key on the verified token/user, not an unverified
+  JWT field — a forged `sub` must not dilute another user's limit.) `/topup` and `/reverse` inherit the
+  same pattern when built.
 
 ### Compliance
 - **System of record:** the immutable `ledger_entries` + append-only `outbox_events` (never purged) are
@@ -383,7 +385,7 @@ Claiming `PROCESSING` in its own committed step means a crash mid-posting leaves
 ## 11. INVARIANTS — MUST NEVER VIOLATE
 
 1. **Never mutate a balance directly.** Money only moves by writing `ledger_entries` (double-entry). Balance is derived from `balance_after`.
-2. **`ledger_entries` is append-only.** Never UPDATE or DELETE a posted entry. Corrections = new compensating entries (REVERSAL). Enforced by service discipline (the posting service only inserts) and, in production, a restricted DB role (REVOKE UPDATE, DELETE) — the thin model carries no guard.
+2. **`ledger_entries` is append-only.** Never UPDATE or DELETE a posted entry. Corrections = new compensating entries (REVERSAL). Enforced by service discipline (the posting service only inserts) and, in production, a restricted DB role (REVOKE UPDATE, DELETE — see `ops/ledger-append-only.sql`) — the thin model carries no guard.
 3. **Debit and credit are one atomic transaction.** Both commit or neither. Per `transaction_id`, debits == credits.
 4. **Always lock accounts in ascending id order** — a separate `select_for_update().get()` per id in Python `sorted()` order, never a single `ORDER BY … FOR UPDATE` query (which does not guarantee Postgres lock-acquisition order; see §6). Re-check balance/status *inside* the lock.
 5. **Every state change emits an event** (via the outbox, same txn) — events are the audit trail + the async mechanism. (Single domain: FKs between tables are fine.)
@@ -440,8 +442,9 @@ across §4–§11 and §16.
 
 ## 13. Dev workflow & skills
 
-> _Scaffolding TBD._ Expected: `docker compose up` (web + worker + beat + postgres + redis);
-> `pytest`; `celery -A app worker`; `celery -A app beat`.
+> Scaffolded — see [README.md](README.md) for the quickstart. `docker compose up` brings up db + redis +
+> web (auto-migrates) + `worker-transfers` + `worker-default` + beat; `docker compose exec web pytest`
+> runs the suite. OpenAPI docs at `/api/v1/docs`.
 
 **Skills to apply during the build** — vendored into [`.claude/skills/`](.claude/skills) (copied from their source repos; 12 installed):
 | Skill | Applied to |
@@ -462,11 +465,14 @@ across §4–§11 and §16.
 > `redis-patterns` don't exist in the source repo (stale) and were **not** installed — `redis-core` + the
 > custom `redis-celery` cover that ground.
 
-**Observability (planned — implement in the build phase, not design-only):** structured JSON logs with
-correlation ids (`transfer_id` / `event_id`); domain counters/gauges emitted from the service layer +
-worker — `transfers.completed` / `transfers.failed`, `outbox.pending` depth, `outbox.dead` depth,
-processing latency, `ledger.discrepancy`; errors to Sentry. **Rate limiting** uses DRF's
-`ScopedRateThrottle` (Redis-backed) — see §10.
+**Observability:** *Implemented* — a per-request correlation id (`X-Request-ID` middleware, honored from
+the client and echoed back) injected into every structured log line via a logging filter; the worker
+binds it to the `transfer_id` (Celery's root-logger hijack is disabled) so a transfer is traceable
+across API and worker, with lifecycle logs on accept/complete/fail. An **OpenAPI 3 schema + Swagger UI**
+(drf-spectacular) is served at `/api/v1/schema` and `/api/v1/docs`. *Planned* — domain metrics
+(`transfers.completed` / `transfers.failed`, `outbox.pending` / `outbox.dead` depth, processing latency,
+`ledger.discrepancy`) via Prometheus/StatsD, Flower for worker/queue health, and errors to Sentry.
+**Rate limiting** — see §10.
 
 ---
 
@@ -489,10 +495,16 @@ All responses use the §15 envelope.
 Only the **core transfer** is async (brief requirement). `topup`/`reverse` are synchronous admin
 operations that call the **same posting service** and emit audit events.
 
+**Implemented in this build:** `GET /accounts/{id}/balance`, `GET /accounts/{id}/ledger`,
+`POST /transfers`, `GET /transfers/{id}`, plus `GET /api/v1/schema` (OpenAPI 3) and `/api/v1/docs`
+(Swagger UI). `POST /accounts`, `topup`, and `reverse` are designed-for, not built in this take-home.
+
+**Transfer ids are UUIDv7** (time-ordered), not a `txf_`-prefixed string — the API returns the raw UUID.
+
 **Key response shapes:**
-- `POST /transfers` → **`202`** `{ "data": { "transfer_id": "txf_…", "status": "PENDING" } }` — the poll-able id for `GET /transfers/{id}`.
+- `POST /transfers` → **`202`** `{ "data": { "transfer_id": "<uuidv7>", "status": "PENDING" } }` — the poll-able id for `GET /transfers/{id}`.
 - `GET /accounts/{id}/balance` → `{ "data": { "account_id", "balance_minor", "currency", "status" } }` (`balance_minor` = the DB `balance_after` of the latest entry, in minor units).
-- `GET /accounts/{id}/ledger` → `{ "data": [ { "direction" (DEBIT|CREDIT), "amount_minor", "currency", "balance_after", "reference", "created_at" } ], "meta": { "next_cursor" } }` — carries the brief's required **Debit/Credit + Timestamp + Transaction reference**.
+- `GET /accounts/{id}/ledger` → `{ "data": { "items": [ { "direction" (DEBIT|CREDIT), "amount_minor", "currency", "balance_after", "reference", "created_at" } ], "next_cursor": <id|null> } }` — keyset-paginated via `?cursor=<next_cursor>`; carries the brief's required **Debit/Credit + Timestamp + Transaction reference**.
 - `POST /transfers/{id}/reverse` → **`201`** `{ "data": { "transfer_id" (the NEW reversal row), "kind": "REVERSAL", "reverses_transfer_id", "status": "COMPLETED", "ledger_transaction_id" } }` — the original transfer is untouched.
 
 **Error codes** per endpoint follow §15; common ones: `400` (missing idempotency key / malformed),
