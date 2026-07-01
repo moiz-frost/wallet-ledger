@@ -6,6 +6,7 @@ from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
 from apps.accounts.validators import check_owner_matches_type
 from apps.common.exceptions import RuleViolationError
+from apps.ledger.factories import LedgerEntryFactory
 from apps.ledger.models import LedgerEntry
 from apps.ledger.services import post_double_entry
 
@@ -87,11 +88,27 @@ def test_api_account_ledger(api_client, api_user):
     _fund(account, 500)
     resp = api_client.get("/api/v1/accounts/bob/ledger/")
     assert resp.status_code == 200
-    rows = resp.json()["data"]
+    data = resp.json()["data"]
+    assert data["next_cursor"] is None
+    rows = data["items"]
     assert len(rows) == 1
     assert rows[0]["direction"] == "CREDIT"
     assert rows[0]["balance_after"] == 500
     assert rows[0]["reference"] == "tp"
+
+
+@pytest.mark.django_db
+def test_api_account_ledger_paginates(api_client, api_user, monkeypatch):
+    from apps.accounts import views
+    monkeypatch.setattr(views, "LEDGER_PAGE", 2)
+    account = AccountFactory(account_id="dave", owner=api_user)
+    for i in range(3):
+        LedgerEntryFactory(account=account, reference=f"e{i}", direction=LedgerEntry.Direction.CREDIT,
+                           amount_minor=10, balance_after=(i + 1) * 10)
+    p1 = api_client.get("/api/v1/accounts/dave/ledger/").json()["data"]
+    assert len(p1["items"]) == 2 and p1["next_cursor"] is not None
+    p2 = api_client.get(f"/api/v1/accounts/dave/ledger/?cursor={p1['next_cursor']}").json()["data"]
+    assert len(p2["items"]) == 1 and p2["next_cursor"] is None
 
 
 @pytest.mark.django_db
