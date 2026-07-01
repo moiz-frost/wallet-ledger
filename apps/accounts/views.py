@@ -1,3 +1,5 @@
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
@@ -16,6 +18,15 @@ def _account_or_404(account_id):
     return account
 
 
+@extend_schema(
+    summary="Account balance",
+    responses=inline_serializer("AccountBalance", {
+        "account_id": serializers.CharField(),
+        "balance_minor": serializers.IntegerField(),
+        "currency": serializers.CharField(),
+        "status": serializers.CharField(),
+    }),
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def account_balance(request, account_id):
@@ -31,6 +42,24 @@ def account_balance(request, account_id):
     })
 
 
+@extend_schema(
+    summary="Account ledger (keyset paginated)",
+    parameters=[
+        OpenApiParameter("cursor", int, OpenApiParameter.QUERY, required=False,
+                         description="Keyset cursor from a previous response's next_cursor."),
+    ],
+    responses=inline_serializer("AccountLedgerPage", {
+        "items": inline_serializer("LedgerEntryOut", {
+            "direction": serializers.CharField(),
+            "amount_minor": serializers.IntegerField(),
+            "currency": serializers.CharField(),
+            "balance_after": serializers.IntegerField(),
+            "reference": serializers.CharField(),
+            "created_at": serializers.DateTimeField(),
+        }, many=True),
+        "next_cursor": serializers.IntegerField(allow_null=True),
+    }),
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def account_ledger(request, account_id):

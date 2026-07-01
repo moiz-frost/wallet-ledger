@@ -1,3 +1,4 @@
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
@@ -18,6 +19,20 @@ def _account_or_404(account_id):
     return account
 
 
+@extend_schema(
+    summary="Initiate a transfer",
+    request=TransferCreateSerializer,
+    parameters=[
+        OpenApiParameter("Idempotency-Key", str, OpenApiParameter.HEADER, required=True,
+                         description="Client-generated key; makes retries safe (replays return 200)."),
+    ],
+    responses={
+        202: OpenApiResponse(description="Accepted — new transfer, processed asynchronously."),
+        200: OpenApiResponse(description="Replay of a prior request with the same Idempotency-Key."),
+        422: OpenApiResponse(description="Validation error or domain rule violation."),
+        429: OpenApiResponse(description="Rate limited."),
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 @throttle_classes([TransfersRateThrottle])
@@ -40,6 +55,7 @@ def create_transfer(request):
     return Response(body, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK)
 
 
+@extend_schema(summary="Get a transfer", responses={200: TransferSerializer})
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def transfer_detail(request, id):

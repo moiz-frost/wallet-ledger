@@ -51,6 +51,7 @@ DJANGO_APPS = [
 THIRD_PARTY_APPS = [
     "rest_framework",
     "rest_framework.authtoken",
+    "drf_spectacular",
 ]
 LOCAL_APPS = [
     "apps.common",
@@ -144,6 +145,14 @@ REST_FRAMEWORK = {
     # errors shaped by this handler (AGENTS.md §15).
     "EXCEPTION_HANDLER": "apps.common.exceptions.exception_handler",
     "DEFAULT_THROTTLE_RATES": {"transfers": env("TRANSFERS_THROTTLE_RATE", default="60/min")},
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+}
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Wallet & Ledger API",
+    "DESCRIPTION": "Event-driven wallet with a double-entry ledger.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
 }
 
 # --- Cache (rate-limit state; a separate Redis DB from the Celery broker) ------
