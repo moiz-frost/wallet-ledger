@@ -30,7 +30,7 @@ services:
       context: .
       target: dev
     # Single dev environment: migrate, then Django's dev server (serves static + auto-reload).
-    command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput && python manage.py runserver 0.0.0.0:8000"
     environment:
       SECRET_KEY: dev-insecure-change-me
       DEBUG: "True"
