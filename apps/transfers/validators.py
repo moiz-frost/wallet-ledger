@@ -1,8 +1,9 @@
 """Transfer business-domain validators — the synchronous pre-checks run before enqueue.
 
-Pure, DB-free functions taking primitives; they raise RuleViolationError (→ 422) and never touch
-HTTP or the ORM. The stateful pre-checks (fast balance check, no-overdraft) live in the transfer
-service under the account row lock, not here. See AGENTS.md §5,§6 / DESIGN.md §8.
+Pure functions taking primitives; they raise RuleViolationError (→ 422), never hit the database or
+touch HTTP (the `Account.Status` import is an enum, not a query), so they unit-test without a DB. The
+stateful pre-checks (fast balance check, no-overdraft) live in the transfer service under the account
+row lock, not here. See AGENTS.md §5,§6 / DESIGN.md §8.
 """
 
 from apps.accounts.models import Account
