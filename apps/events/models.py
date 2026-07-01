@@ -5,9 +5,7 @@ from django.utils import timezone
 
 
 class OutboxEvent(models.Model):
-    """Transactional outbox: an event written in the SAME txn as the state change, published later
-    by the relay (which flips PENDING → PUBLISHED). `available_at` + `attempts` drive retry/backoff.
-    """
+    """Transactional outbox: an event written in the same txn as the state change, published by the relay."""
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"
@@ -34,9 +32,7 @@ class OutboxEvent(models.Model):
 
 
 class InboxEvent(models.Model):
-    """Consumer dedup/ack: a row means `consumer` has processed `event_id`, so redeliveries are
-    skipped. Composite PK (event_id, consumer) lets independent consumers dedup the same event.
-    """
+    """Consumer dedup/ack — composite PK (event_id, consumer). Scaffolding; no consumer wired yet."""
 
     pk = models.CompositePrimaryKey("event_id", "consumer")
     event_id = models.UUIDField()
@@ -47,8 +43,7 @@ class InboxEvent(models.Model):
         db_table = "inbox_events"
 
     def save(self, *args, **kwargs):
-        # Insert-only dedup record: force INSERT so a redelivery deterministically hits the
-        # composite-PK violation (a plain .save() would otherwise UPDATE-first and misbehave).
+        # Insert-only: force INSERT so a redelivery hits the composite-PK violation, not an UPDATE.
         kwargs.setdefault("force_insert", True)
         super().save(*args, **kwargs)
 

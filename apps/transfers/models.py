@@ -4,13 +4,7 @@ from django.db import models
 
 
 class Transfer(models.Model):
-    """A transfer job/saga record (thin). Business rules live in transfers/validators.py + the
-    transfer service; money movement is posted to the ledger by the posting service.
-
-    `id` is a UUIDv7 (time-ordered → sequential index inserts) and doubles as the public id and the
-    ledger `reference`. The two DB uniques below are the only DB constraints — concurrency primitives
-    that can't be enforced safely in app code (AGENTS.md §5 / DESIGN.md §8).
-    """
+    """A transfer job/saga record (thin). UUIDv7 id doubles as the ledger reference."""
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"

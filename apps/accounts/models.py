@@ -5,12 +5,7 @@ from django.db import models
 
 
 class Account(models.Model):
-    """A money-holding account: a customer wallet (USER) or a bookkeeping account (SYSTEM).
-
-    The model is intentionally thin — structure only. Business rules (USER↔owner pairing,
-    unique account_id, currency match) live in apps/accounts/validators.py and the accounts
-    service, not on the model and not in DB constraints — see AGENTS.md §4 / DESIGN.md §8.
-    """
+    """A money-holding account: a customer wallet (USER) or bookkeeping account (SYSTEM). Thin."""
 
     class Type(models.TextChoices):
         USER = "USER", "User"

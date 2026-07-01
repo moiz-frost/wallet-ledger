@@ -1,10 +1,4 @@
-"""
-Django settings for the Wallet & Ledger platform.
-
-Single settings module (one environment, by design — see DESIGN.md / AGENTS.md).
-All environment-specific values come from env vars (12-factor) via django-environ,
-with safe local defaults. There is intentionally no dev/prod/test split.
-"""
+"""Django settings — single env-driven module (12-factor), no dev/prod/test split."""
 
 from pathlib import Path
 

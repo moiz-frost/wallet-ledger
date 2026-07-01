@@ -1,8 +1,4 @@
-"""Wrap successful API responses in the standard ``{"data": ...}`` envelope (AGENTS.md §15).
-
-Error responses (status >= 400) are already shaped as ``{"error": {...}}`` by the central
-exception handler, so they pass through untouched.
-"""
+"""Wrap successful responses in {"data": ...}; errors are already {"error": ...} and pass through."""
 
 from rest_framework.renderers import JSONRenderer
 

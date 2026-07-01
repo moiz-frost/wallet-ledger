@@ -1,10 +1,4 @@
-"""Domain exceptions + the central DRF exception handler (AGENTS.md §15, invariants 11-12).
-
-Services and validators raise these domain exceptions and never touch HTTP. One handler maps both
-domain and DRF exceptions onto the standard error envelope:
-
-    {"error": {"code": "<machine_code>", "message": "<human>", "details": {...}}}
-"""
+"""Domain exceptions + the central DRF exception handler → {"error": {...}} envelope."""
 
 import logging
 
@@ -35,18 +29,14 @@ class InsufficientFundsError(DomainError):
 
 
 class RuleViolationError(DomainError):
-    """A row-local invariant / business-rule violation raised by a validator or service
-    (e.g. amount > 0, owner↔type, currency match). One shared 422 for these rather than a
-    class per rule; the message carries the specifics."""
+    """Shared 422 for business-rule violations (amount, owner↔type, currency, …)."""
 
     code = "rule_violation"
     status_code = 422
     message = "Business rule violated."
 
 
-# Add further DomainError subclasses here as the features that raise them land
-# (e.g. account-inactive, invalid-state). Authorization and not-found reuse DRF's
-# built-in PermissionDenied / NotFound, mapped below.
+# Add DomainError subclasses as features land; auth/not-found reuse DRF built-ins (mapped below).
 
 
 # DRF exception class -> (code, http status). ValidationError is handled separately.

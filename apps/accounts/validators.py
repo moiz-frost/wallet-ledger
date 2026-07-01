@@ -1,10 +1,4 @@
-"""Account business-rule validators.
-
-Pure functions the accounts service calls before persisting. Kept off the model so the model stays a
-thin structural definition (AGENTS.md §4 / DESIGN.md §8). They take primitives (not a model instance),
-raise RuleViolationError (→ 422), and never hit the database or touch HTTP (the `Account.Type` import
-is an enum, not a query) — so they unit-test without a database.
-"""
+"""Account domain validators — pure functions, raise RuleViolationError."""
 
 from apps.accounts.models import Account
 from apps.common.exceptions import RuleViolationError

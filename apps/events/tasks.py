@@ -10,9 +10,7 @@ RELAY_BATCH = 100
 
 @shared_task
 def relay_outbox():
-    """Publish PENDING outbox events. TransferRequested → enqueue the worker; other event types have
-    no active consumer yet, so they are marked PUBLISHED as audit records. A failed publish backs off
-    via available_at and is retried next tick (at-least-once)."""
+    """Publish PENDING outbox events: TransferRequested → enqueue the worker; others → mark PUBLISHED."""
     from apps.transfers.tasks import process_transfer_task  # lazy: avoid load-time app coupling
 
     now = timezone.now()

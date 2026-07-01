@@ -18,14 +18,8 @@ def _latest_balance(account):
 @transaction.atomic
 def post_double_entry(*, reference, kind, debit_account, credit_account, amount_minor,
                       transaction_id=None, require_active=False):
-    """Atomically append a balanced DEBIT+CREDIT pair and return them.
-
-    Locks both accounts (ascending id) to serialize concurrent posters, then enforces
-    no-overdraft for USER debits under that lock. SYSTEM accounts may go negative.
-    Both accounts are assumed to share a currency (checked synchronously before enqueue).
-    ``require_active=True`` (the transfer path) rejects a non-ACTIVE account under the lock —
-    closing the freeze-after-pre-check race; admin ops (topup) leave it False.
-    """
+    """Atomically append a balanced DEBIT+CREDIT pair (locks both accounts, enforces no-overdraft
+    for USER). require_active rejects a non-ACTIVE account under the lock."""
     check_amount_positive(amount_minor)
     if debit_account.id == credit_account.id:
         raise RuleViolationError("debit and credit accounts must differ.")

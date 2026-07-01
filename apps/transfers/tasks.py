@@ -18,8 +18,7 @@ def process_transfer_task(transfer_id):
 
 @shared_task
 def sweep_stuck_transfers():
-    """Backstop: re-enqueue transfers stuck PENDING/PROCESSING with nothing posted (worker crash or
-    lost task). process_transfer is idempotent, so re-enqueuing an in-flight transfer is safe."""
+    """Backstop: re-enqueue transfers stuck PENDING/PROCESSING with nothing posted."""
     cutoff = timezone.now() - timedelta(seconds=STUCK_AFTER_SECONDS)
     stuck = list(
         Transfer.objects.filter(
