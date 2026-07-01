@@ -1,42 +1,15 @@
-import uuid
-
 import pytest
-from django.contrib.auth import get_user_model
 
-from apps.accounts.models import Account
 from apps.common.exceptions import RuleViolationError
-from apps.ledger.models import LedgerEntry
+from apps.ledger.factories import LedgerEntryFactory
 from apps.ledger.validators import check_amount_positive
-
-User = get_user_model()
-
-
-@pytest.fixture
-def user_account(db):
-    user = User.objects.create_user("alice", password="x")
-    return Account.objects.create(account_id="acc_alice", owner=user, currency="AED")
-
-
-def _entry(account, **overrides):
-    fields = {
-        "transaction_id": uuid.uuid4(),
-        "reference": "txf_1",
-        "kind": LedgerEntry.Kind.TRANSFER,
-        "account": account,
-        "direction": LedgerEntry.Direction.CREDIT,
-        "amount_minor": 100,
-        "balance_after": 100,
-        "currency": "AED",
-    }
-    fields.update(overrides)
-    return LedgerEntry.objects.create(**fields)
 
 
 # --- model: structure only (thin, no self-validation) --------------------------
 
 @pytest.mark.django_db
-def test_can_post_an_entry(user_account):
-    entry = _entry(user_account)
+def test_can_post_an_entry():
+    entry = LedgerEntryFactory()
     assert entry.pk is not None
     assert entry.balance_after == 100
 
