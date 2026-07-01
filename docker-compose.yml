@@ -53,9 +53,15 @@ services:
     ports:
       - "8000:8000"
 
-  worker:
+  # Dedicated worker for the transfers (money hot-path) queue — scale this independently.
+  worker-transfers:
     <<: *app
-    command: celery -A config worker -Q money,default -l info
+    command: celery -A config worker -Q transfers -l info -n transfers@%h
+
+  # Worker for maintenance tasks (outbox relay, stuck-transfer sweeper) on the default queue.
+  worker-default:
+    <<: *app
+    command: celery -A config worker -Q default -l info -n default@%h
 
   beat:
     <<: *app
