@@ -1,9 +1,9 @@
 """Ledger posting validators.
 
 Pure, DB-free functions the posting service calls before writing entries. Row-local invariants
-only; stateful rules (no-overdraft, which needs the account row lock; currency match, which is
-cross-model) live in the posting service. They raise RuleViolationError (→ 422) and never touch
-HTTP or the ORM. See AGENTS.md §4 / DESIGN.md §8.
+only; the stateful no-overdraft rule (needs the account row lock) lives in the posting service, and
+currency match is a synchronous pre-check before enqueue (not re-checked at posting). They raise
+RuleViolationError (→ 422) and never touch HTTP or the ORM. See AGENTS.md §4 / DESIGN.md §8.
 """
 
 from apps.common.exceptions import RuleViolationError
