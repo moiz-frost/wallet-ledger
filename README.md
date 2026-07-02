@@ -8,6 +8,9 @@ data-model rationale, event flow, failure handling, scaling, and security live i
 **[DESIGN.md](DESIGN.md)**; `AGENTS.md` is the implementation contract (money rules + exact schema).
 This README is the practical entry point.
 
+📄 **[document.pdf](document.pdf)** - the complete documentation as a single PDF (this README, PRD,
+DESIGN, AGENTS, transfer flows, testing guide, and AI usage merged, with rendered diagrams).
+
 ## Setup
 
 Prerequisites: **Docker + Docker Compose**. Nothing else - Python, Postgres, and Redis all run in
