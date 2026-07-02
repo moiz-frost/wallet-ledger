@@ -276,6 +276,25 @@ def test_api_post_transfer_returns_202(api_client, api_user):
 
 
 @pytest.mark.django_db
+def test_api_idempotency_key_conflict_on_different_body(api_client, api_user):
+    sender, receiver = AccountFactory(owner=api_user), AccountFactory()
+    _fund(sender, 10000)
+    r1 = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
+                         format="json", HTTP_IDEMPOTENCY_KEY="dup")
+    assert r1.status_code == 202
+    # same key, different amount → conflict, not a silent replay
+    r2 = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=500),
+                         format="json", HTTP_IDEMPOTENCY_KEY="dup")
+    assert r2.status_code == 409
+    assert r2.json()["error"]["code"] == "idempotency_key_conflict"
+    # same key, same body → 200 replay of the original
+    r3 = api_client.post("/api/v1/transfers/", _post_body(sender, receiver, amount=100),
+                         format="json", HTTP_IDEMPOTENCY_KEY="dup")
+    assert r3.status_code == 200
+    assert r3.json()["data"]["transfer_id"] == r1.json()["data"]["transfer_id"]
+
+
+@pytest.mark.django_db
 def test_api_post_transfer_missing_idempotency_key_400(api_client, api_user):
     sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)

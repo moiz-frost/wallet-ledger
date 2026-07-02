@@ -6,7 +6,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
-from apps.common.exceptions import DomainError, InsufficientFundsError
+from apps.common.exceptions import ConflictError, DomainError, InsufficientFundsError
 from apps.common.observability import set_correlation_id
 from apps.events.models import OutboxEvent
 from apps.ledger.models import LedgerEntry
@@ -25,6 +25,15 @@ logger = logging.getLogger("wallet.transfers")
 def _latest_balance(account_id):
     last = LedgerEntry.objects.filter(account_id=account_id).order_by("-id").first()
     return last.balance_after if last else 0
+
+
+def _replay(existing, *, receiver_id, amount_minor, currency):
+    """A reused key must carry the SAME request, else it's a conflict (409), not a replay."""
+    if (existing.receiver_id != receiver_id or existing.amount_minor != amount_minor
+            or existing.currency != currency):
+        raise ConflictError("Idempotency-Key reused with a different request.",
+                            code="idempotency_key_conflict")
+    return existing, False
 
 
 def _event_payload(transfer):
@@ -70,10 +79,10 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
     check_currencies_match(currency, sender.currency, receiver.currency)
     check_accounts_active(sender.status, receiver.status)
 
-    # Replay a prior request for this key without re-checking balance.
+    # Replay a prior request for this key without re-checking balance (409 if the body differs).
     existing = Transfer.objects.filter(sender=sender, idempotency_key=idempotency_key).first()
     if existing is not None:
-        return existing, False
+        return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
 
     # Fast, advisory balance check — fail the API early. The worker re-checks authoritatively.
     balance = _latest_balance(sender.id)
@@ -87,7 +96,8 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
                 currency=currency, idempotency_key=idempotency_key,
             )
     except IntegrityError:
-        return Transfer.objects.get(sender=sender, idempotency_key=idempotency_key), False
+        existing = Transfer.objects.get(sender=sender, idempotency_key=idempotency_key)
+        return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
 
     OutboxEvent.objects.create(
         event_type="TransferRequested", aggregate_id=str(transfer.id), payload=_event_payload(transfer),
