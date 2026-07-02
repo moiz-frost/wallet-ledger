@@ -20,10 +20,10 @@ def test_create_outbox_event_defaults():
 
 @pytest.mark.django_db
 def test_relay_enqueues_transfer_requested_and_marks_published():
-    event = OutboxEventFactory(event_type="TransferRequested", payload={"transfer_id": "abc"})
+    event = OutboxEventFactory(event_type="TransferRequested", aggregate_id="abc")
     with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
         published = relay_outbox()
-    delay.assert_called_once_with("abc")
+    delay.assert_called_once_with("abc")  # relay enqueues by aggregate_id (transfer public_id)
     event.refresh_from_db()
     assert event.status == OutboxEvent.Status.PUBLISHED and event.published_at is not None
     assert published == 1

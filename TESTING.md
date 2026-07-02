@@ -2,7 +2,7 @@
 
 Hands-on walkthrough to verify every endpoint and scenario yourself. Two paths:
 
-- **Path A - Playground (fastest):** point-and-click, renders the full picture (transfer + ledger legs +
+- **Path A - Playground (fastest):** point-and-click, renders the full picture (transfer + ledger entries +
   events + job status). Best for the scenarios.
 - **Path B - curl:** exercises the real REST API directly. Best for checking the contract + status codes.
 
@@ -36,7 +36,7 @@ demo user, so there is no setup. Verify:
 | Concurrency / no double-spend | 5 fired, **exactly 1** `COMPLETED`, the rest `FAILED` |
 | Rate limit | some accepted, then `429` (dev limit 15/min) |
 | Sweeper recovery | a `PROCESSING`-stuck transfer → after sweep → `COMPLETED` |
-| Reconciliation | "Reconciliation OK - all invariants hold" |
+| Reconciliation | "Reconciliation OK - all rules hold" |
 
 That single page exercises the whole system end to end. The rest of this guide is the raw API.
 
@@ -61,7 +61,7 @@ export API="http://localhost:8000/api/v1"
 
 ### 2. Create two accounts
 
-`account_id` is **server-generated** (`acc_...`); you only send the currency.
+`account_id` is a **server-generated** UUID (UUIDv7); you only send the currency.
 
 ```bash
 curl -s -X POST $API/accounts/ -H "Authorization: Token $TOK" \
@@ -70,12 +70,12 @@ curl -s -X POST $API/accounts/ -H "Authorization: Token $TOK" \
      -H "Content-Type: application/json" -d '{"currency":"AED"}'
 ```
 
-**Expect** `201` twice, each: `{"data":{"account_id":"acc_...","currency":"AED","account_type":"USER","status":"ACTIVE"}}`.
+**Expect** `201` twice, each: `{"data":{"account_id":"<uuid>","currency":"AED","account_type":"USER","status":"ACTIVE"}}`.
 Save them:
 
 ```bash
-export SND="acc_...(first)"
-export RCV="acc_...(second)"
+export SND="<uuid-first>"
+export RCV="<uuid-second>"
 ```
 
 Quick checks:
@@ -92,9 +92,10 @@ docker compose exec web python manage.py shell -c "
 from apps.accounts.models import Account
 from apps.ledger.models import LedgerEntry
 from apps.ledger.services import post_double_entry
-sysacc,_ = Account.objects.get_or_create(account_id='sys_clearing', defaults={'account_type':Account.Type.SYSTEM,'currency':'AED'})
+sysacc = (Account.objects.filter(account_type=Account.Type.SYSTEM, currency='AED').first()
+          or Account.objects.create(account_type=Account.Type.SYSTEM, currency='AED'))
 snd = Account.objects.get(account_id='$SND')
-post_double_entry(reference='seed-'+snd.account_id, kind=LedgerEntry.Kind.TOPUP, debit_account=sysacc, credit_account=snd, amount_minor=100000)
+post_double_entry(reference='seed-'+str(snd.account_id), kind=LedgerEntry.Kind.TOPUP, debit_account=sysacc, credit_account=snd, amount_minor=100000)
 print('funded', snd.account_id)
 "
 ```
@@ -104,7 +105,7 @@ Check the balance:
 ```bash
 curl -s $API/accounts/$SND/balance/ -H "Authorization: Token $TOK"
 ```
-**Expect** `{"data":{"account_id":"acc_...","balance_minor":100000,"currency":"AED","status":"ACTIVE"}}`.
+**Expect** `{"data":{"account_id":"<uuid>","balance_minor":100000,"currency":"AED","status":"ACTIVE"}}`.
 
 ### 4. Initiate a transfer (async, idempotent)
 
@@ -127,7 +128,7 @@ export TID="<transfer_id>"
 curl -s $API/transfers/$TID/ -H "Authorization: Token $TOK"
 ```
 **Expect** within ~5s (the relay runs every 5s, then the worker posts): `status` moves `PENDING` ->
-`COMPLETED`, and `ledger_transaction_id` is set.
+`COMPLETED`, and its ledger entries are posted (each references the transfer's `public_id`).
 
 ### 6. Verify balances + ledger moved
 
@@ -194,7 +195,7 @@ done; echo
 ```bash
 docker compose exec web python manage.py reconcile
 ```
-**Expect** `reconciliation OK - all invariants hold` (exit 0). It checks per-account balance
+**Expect** `reconciliation OK - all rules hold` (exit 0). It checks per-account balance
 consistency, per-transaction zero-sum, system-wide zero-sum per currency, and no negative USER balance.
 
 ---
@@ -203,7 +204,7 @@ consistency, per-transaction zero-sum, system-wide zero-sum per currency, and no
 
 - **Flower** (Celery jobs/queues/workers): http://localhost:5555 - watch `process_transfer_task` fire.
 - **Django admin** (browse rows): http://localhost:8000/admin/ (log in with your superuser). Open a
-  Transfer to see its ledger legs + emitted events; the ledger is view-only (append-only).
+  Transfer to see its ledger entries + emitted events; the ledger is view-only (append-only).
 - **Structured logs** with a correlation id that spans API + worker:
   ```bash
   docker compose logs worker-transfers --tail 20      # look for cid=<transfer_id> ... transfer completed
@@ -215,7 +216,7 @@ consistency, per-transaction zero-sum, system-wide zero-sum per currency, and no
 
 ## Results checklist
 
-- [ ] `POST /accounts` -> 201 with a server-generated `acc_...` id; bad currency -> 422; no token -> 401
+- [ ] `POST /accounts` -> 201 with a server-generated UUID `account_id`; bad currency -> 422; no token -> 401
 - [ ] `POST /transfers` -> 202 PENDING; polls to COMPLETED; balances + ledger move correctly
 - [ ] Same key + same body -> 200 replay (same id); different body -> 409
 - [ ] Over-balance -> 422 insufficient_funds (no transfer created)

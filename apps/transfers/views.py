@@ -42,15 +42,15 @@ def create_transfer(request):
         sender=sender, receiver=receiver, amount_minor=data["amount_minor"],
         currency=data["currency"], idempotency_key=idempotency_key, requester_id=request.user.id,
     )
-    body = {"transfer_id": str(transfer.id), "status": transfer.status}
+    body = {"transfer_id": str(transfer.public_id), "status": transfer.status}
     return Response(body, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK)
 
 
 @extend_schema(summary="Get a transfer", responses={200: TransferSerializer})
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
-def transfer_detail(request, id):
-    transfer = Transfer.objects.select_related("sender", "receiver").filter(id=id).first()
+def transfer_detail(request, public_id):
+    transfer = Transfer.objects.select_related("sender", "receiver").filter(public_id=public_id).first()
     if transfer is None:
         raise NotFound("Transfer not found.")
     if request.user.id not in (transfer.sender.owner_id, transfer.receiver.owner_id):

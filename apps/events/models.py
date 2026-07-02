@@ -16,7 +16,8 @@ class OutboxEvent(models.Model):
     id = models.BigAutoField(primary_key=True)
     event_id = models.UUIDField(default=uuid.uuid7, editable=False, db_index=True)
     event_type = models.CharField(max_length=64)
-    aggregate_id = models.CharField(max_length=64, db_index=True)  # e.g. the transfer id
+    aggregate_type = models.CharField(max_length=32, default="transfer")  # what aggregate_id refers to
+    aggregate_id = models.CharField(max_length=64, db_index=True)  # the aggregate's public id
     payload = models.JSONField(default=dict)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     attempts = models.PositiveIntegerField(default=0)

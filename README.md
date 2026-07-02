@@ -5,7 +5,7 @@ immutable **double-entry ledger**. Django + DRF + Celery + Redis + Postgres.
 
 Correctness and auditability over cleverness - this is a money system. The full architecture,
 data-model rationale, event flow, failure handling, scaling, and security live in
-**[DESIGN.md](DESIGN.md)**; `AGENTS.md` is the implementation contract (invariants + exact schema).
+**[DESIGN.md](DESIGN.md)**; `AGENTS.md` is the implementation contract (money rules + exact schema).
 This README is the practical entry point.
 
 ## Setup
@@ -95,7 +95,7 @@ Error codes → HTTP: `bad_request` 400 · `validation_error` / `rule_violation`
 
 1. **Same-currency only** (no FX) - currency is validated synchronously before enqueue.
 2. **Accounts are created via `POST /accounts`** (owned by the caller) or admin/seed; the public
-   `account_id` is **server-generated** (`acc_…`), not client-supplied. There is no separate
+   `account_id` is a **server-generated** UUIDv7, not client-supplied. There is no separate
    user-registration flow. Wallets are funded from a SYSTEM clearing account.
 3. **Auth is a simple token** (per the brief) - no registration, refresh, or RBAC; one token = one user.
 4. **Money is integer minor units** (fils/cents); the client sends `amount_minor`. No float/decimal money.
@@ -135,8 +135,8 @@ Four ways to poke at a running stack and see what happens end to end:
 
 | URL | What |
 |---|---|
-| http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) - one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger legs + emitted events + job status. |
-| http://localhost:8000/admin/ | **Django admin** - browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser - see below. |
+| http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) - one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger entries + emitted events + job status. |
+| http://localhost:8000/admin/ | **Django admin** - browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger entries and events. Needs a superuser - see below. |
 | http://localhost:5555 | **Flower** - Celery tasks, queues, and worker liveness. |
 | http://localhost:8000/api/v1/docs/ | **Swagger UI** - drive the raw API with your own token. |
 

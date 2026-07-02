@@ -31,8 +31,8 @@ def test_transfer_detail_returns_full_picture(client, settings):
     receiver = Account.objects.get(account_id=b["receiver"]["account_id"])
     t, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=400,
                              currency="AED", idempotency_key="pg-k1", requester_id=sender.owner_id)
-    process_transfer(str(t.id))
-    detail = client.get(f"/playground/api/transfer/{t.id}").json()
+    process_transfer(str(t.public_id))
+    detail = client.get(f"/playground/api/transfer/{t.public_id}").json()
     assert detail["transfer"]["status"] == "COMPLETED"
     assert len(detail["ledger"]) == 2
     assert {e["direction"] for e in detail["ledger"]} == {"DEBIT", "CREDIT"}

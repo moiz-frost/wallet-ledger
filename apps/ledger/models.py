@@ -1,5 +1,3 @@
-import uuid
-
 from django.db import models
 
 
@@ -16,15 +14,20 @@ class LedgerEntry(models.Model):
         ADJUSTMENT = "ADJUSTMENT", "Adjustment"
 
     id = models.BigAutoField(primary_key=True)
-    # Groups the legs of ONE movement; the posting service assigns one shared value per movement.
-    transaction_id = models.UUIDField(default=uuid.uuid7, editable=False)
-    reference = models.CharField(max_length=64)  # business id (e.g. the transfer_id)
+    transfer = models.ForeignKey(
+        "transfers.Transfer",
+        null=True, blank=True,  # null for funding / adjustments that aren't a transfer
+        on_delete=models.PROTECT,
+        related_name="ledger_entries",
+        db_constraint=False,  # app-level FK check -> shard-friendly
+    )
+    reference = models.CharField(max_length=64)  # movement dedup key (= transfer.public_id, or a funding id)
     kind = models.CharField(max_length=16, choices=Kind.choices)
     account = models.ForeignKey(
         "accounts.Account",
         on_delete=models.PROTECT,
         related_name="entries",
-        db_constraint=False,  # referential integrity enforced in the app, not the DB
+        db_constraint=False,  # app-level FK check -> shard-friendly
     )
     direction = models.CharField(max_length=6, choices=Direction.choices)
     amount_minor = models.BigIntegerField()  # magnitude, > 0 (validated by ledger validators)
@@ -35,18 +38,18 @@ class LedgerEntry(models.Model):
     class Meta:
         db_table = "ledger_entries"
         constraints = [
-            # Ledger-level idempotency: one DEBIT + one CREDIT per reference (exactly-once posting).
+            # One DEBIT + one CREDIT per reference: exactly-once posting, atomic with the insert.
             models.UniqueConstraint(
                 fields=["reference", "direction"], name="uq_ledger_reference_direction"
             ),
-            # Financial integrity guaranteed at the DB, not just the validators: amount is a magnitude.
+            # Amount is a positive magnitude, guaranteed at the DB, not just the validators.
             models.CheckConstraint(
                 condition=models.Q(amount_minor__gt=0), name="ck_ledger_amount_positive"
             ),
         ]
         indexes = [
             models.Index(fields=["account", "-id"], name="ledger_account_latest"),
-            models.Index(fields=["transaction_id"], name="ledger_txn"),
+            models.Index(fields=["reference"], name="ledger_reference"),
         ]
 
     def __str__(self):

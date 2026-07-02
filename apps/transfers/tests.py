@@ -1,6 +1,5 @@
 import random
 import threading
-import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -35,7 +34,7 @@ def _balance(account):
 
 
 def _fund(account, amount):
-    system = AccountFactory(system=True, account_id=f"clearing_{account.account_id}")
+    system = AccountFactory(system=True)
     post_double_entry(reference=f"tp-{account.account_id}", kind=LedgerEntry.Kind.TOPUP,
                       debit_account=system, credit_account=account, amount_minor=amount)
 
@@ -47,7 +46,7 @@ def test_create_transfer_defaults():
     t = TransferFactory()
     assert t.status == Transfer.Status.PENDING
     assert t.kind == Transfer.Kind.TRANSFER
-    assert t.id.version == 7  # UUIDv7
+    assert t.public_id.version == 7  # UUIDv7 public identifier
 
 
 # --- business-domain validators: pure, no DB -----------------------------------
@@ -87,7 +86,7 @@ def test_initiate_creates_pending_and_outbox():
     assert created is True
     assert transfer.status == Transfer.Status.PENDING
     assert OutboxEvent.objects.filter(event_type="TransferRequested",
-                                      aggregate_id=str(transfer.id)).count() == 1
+                                      aggregate_id=str(transfer.public_id)).count() == 1
 
 
 @pytest.mark.django_db
@@ -120,13 +119,13 @@ def test_process_completes_and_moves_balance():
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
                                     currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
-    process_transfer(transfer.id)
+    process_transfer(transfer.public_id)
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.COMPLETED
-    assert transfer.ledger_transaction_id is not None
+    assert LedgerEntry.objects.filter(transfer=transfer).count() == 2  # debit + credit linked back
     assert _balance(sender) == 700 and _balance(receiver) == 300
     assert OutboxEvent.objects.filter(event_type="TransferCompleted",
-                                      aggregate_id=str(transfer.id)).count() == 1
+                                      aggregate_id=str(transfer.public_id)).count() == 1
 
 
 @pytest.mark.django_db
@@ -135,10 +134,10 @@ def test_process_idempotent_on_redelivery():
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
                                     currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
-    process_transfer(transfer.id)
-    process_transfer(transfer.id)  # redelivery → no double-post
+    process_transfer(transfer.public_id)
+    process_transfer(transfer.public_id)  # redelivery → no double-post
     assert _balance(sender) == 700
-    assert LedgerEntry.objects.filter(reference=str(transfer.id)).count() == 2  # one debit + one credit
+    assert LedgerEntry.objects.filter(reference=str(transfer.public_id)).count() == 2  # one debit + one credit
     assert OutboxEvent.objects.filter(event_type="TransferCompleted").count() == 1
 
 
@@ -147,13 +146,13 @@ def test_process_marks_failed_when_funds_gone():
     # A PENDING transfer the worker can't satisfy (factory bypasses initiate's fast check).
     sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
     transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=500, currency="AED")
-    process_transfer(transfer.id)
+    process_transfer(transfer.public_id)
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.FAILED
     assert transfer.failure_reason == "insufficient_funds"
-    assert transfer.ledger_transaction_id is None
+    assert LedgerEntry.objects.filter(transfer=transfer).count() == 0  # nothing posted
     assert OutboxEvent.objects.filter(event_type="TransferFailed",
-                                      aggregate_id=str(transfer.id)).count() == 1
+                                      aggregate_id=str(transfer.public_id)).count() == 1
 
 
 @pytest.mark.django_db
@@ -164,11 +163,11 @@ def test_process_fails_on_account_frozen_after_accept():
     transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=100, currency="AED")
     receiver.status = Account.Status.FROZEN
     receiver.save(update_fields=["status", "updated_at"])
-    process_transfer(transfer.id)
+    process_transfer(transfer.public_id)
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.FAILED
     assert transfer.failure_reason == "rule_violation"
-    assert transfer.ledger_transaction_id is None
+    assert LedgerEntry.objects.filter(transfer=transfer).count() == 0  # nothing posted
 
 
 # --- sweeper -------------------------------------------------------------------
@@ -180,17 +179,17 @@ def test_sweeper_reenqueues_stuck_processing():
     Transfer.objects.filter(id=t.id).update(updated_at=timezone.now() - timedelta(seconds=600))
     with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
         n = sweep_stuck_transfers()
-    delay.assert_called_once_with(str(t.id))
+    delay.assert_called_once_with(str(t.public_id))
     assert n == 1
 
 
 @pytest.mark.django_db
-def test_sweeper_ignores_recent_and_already_posted():
+def test_sweeper_ignores_recent_and_already_completed():
     TransferFactory(status=Transfer.Status.PROCESSING)  # recent → skip
-    posted = TransferFactory(status=Transfer.Status.PROCESSING)
-    Transfer.objects.filter(id=posted.id).update(
-        ledger_transaction_id=uuid.uuid4(), updated_at=timezone.now() - timedelta(seconds=600),
-    )  # old but posted → skip
+    done = TransferFactory(status=Transfer.Status.PROCESSING)
+    Transfer.objects.filter(id=done.id).update(
+        status=Transfer.Status.COMPLETED, updated_at=timezone.now() - timedelta(seconds=600),
+    )  # old but no longer PENDING/PROCESSING → skip
     with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
         n = sweep_stuck_transfers()
     delay.assert_not_called()
@@ -236,7 +235,7 @@ def api_client(api_user):
 
 
 def _post_body(sender, receiver, amount=300):
-    return {"sender_account_id": sender.account_id, "receiver_account_id": receiver.account_id,
+    return {"sender_account_id": str(sender.account_id), "receiver_account_id": str(receiver.account_id),
             "amount_minor": amount, "currency": "AED"}
 
 
@@ -315,9 +314,9 @@ def test_api_get_transfer_detail(api_client, api_user):
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
                                     currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
-    resp = api_client.get(f"/api/v1/transfers/{transfer.id}/")
+    resp = api_client.get(f"/api/v1/transfers/{transfer.public_id}/")
     assert resp.status_code == 200
-    assert resp.json()["data"]["transfer_id"] == str(transfer.id)
+    assert resp.json()["data"]["transfer_id"] == str(transfer.public_id)
 
 
 @pytest.mark.django_db
@@ -351,7 +350,7 @@ def test_concurrent_double_process_posts_once():
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
                                     currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
-    tid = str(transfer.id)
+    tid = str(transfer.public_id)
 
     start = threading.Barrier(2)
 
@@ -380,7 +379,7 @@ def test_concurrent_double_process_fails_once():
     """Two workers process the same UNfunded transfer at once → exactly one TransferFailed event."""
     sender, receiver = AccountFactory(), AccountFactory()  # sender has no funds
     transfer = TransferFactory(sender=sender, receiver=receiver, amount_minor=300, currency="AED")
-    tid = str(transfer.id)
+    tid = str(transfer.public_id)
 
     start = threading.Barrier(2)
 
@@ -403,7 +402,7 @@ def test_concurrent_double_process_fails_once():
     assert OutboxEvent.objects.filter(event_type="TransferFailed", aggregate_id=tid).count() == 1
 
 
-# --- consistency: invariants hold after a concurrent workload ------------------
+# --- consistency: money rules hold after a concurrent workload -----------------
 
 @pytest.mark.django_db(transaction=True)
 def test_ledger_stays_consistent_under_concurrent_transfers():
@@ -424,7 +423,7 @@ def test_ledger_stays_consistent_under_concurrent_transfers():
             transfer, _ = initiate_transfer(sender=accounts[src], receiver=accounts[dst],
                                             amount_minor=amount, currency="AED", idempotency_key=key,
                                             requester_id=accounts[src].owner_id)
-            process_transfer(transfer.id)
+            process_transfer(transfer.public_id)
         except InsufficientFundsError:
             pass  # rejected at the sync fast-check - fine
         finally:
@@ -454,7 +453,7 @@ def test_concurrent_same_idempotency_key_creates_one_transfer():
             transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
                                             currency="AED", idempotency_key="same-key",
                                             requester_id=sender.owner_id)
-            ids.append(str(transfer.id))
+            ids.append(str(transfer.public_id))
         finally:
             connection.close()
 
@@ -483,7 +482,7 @@ def test_sweeper_recovers_crashed_processing_transfer(celery_eager):
 
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.COMPLETED
-    assert transfer.ledger_transaction_id is not None
+    assert LedgerEntry.objects.filter(transfer=transfer).count() == 2  # debit + credit linked back
     assert _balance(sender) == 700
 
 
@@ -504,7 +503,7 @@ def test_process_transfer_task_dead_letters_poison_message(celery_eager, monkeyp
     monkeypatch.setattr("apps.transfers.tasks.process_transfer", boom)
     monkeypatch.setattr(process_transfer_task, "max_retries", 0)  # exhaust immediately
 
-    process_transfer_task.delay(str(transfer.id))
+    process_transfer_task.delay(str(transfer.public_id))
 
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.FAILED

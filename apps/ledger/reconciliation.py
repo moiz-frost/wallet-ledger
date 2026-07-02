@@ -1,4 +1,4 @@
-"""Ledger reconciliation - verify the money invariants; never mutates."""
+"""Ledger reconciliation - verify the money rules; never mutates."""
 
 from django.db.models import F, Q, Sum
 from django.db.models.functions import Coalesce
@@ -10,7 +10,7 @@ D = LedgerEntry.Direction
 
 
 def reconcile():
-    """Return a list of invariant violations (empty = healthy)."""
+    """Return a list of rule violations (empty = healthy)."""
     violations = []
 
     # 1. Per account: every entry's balance_after is the running signed sum; USER never goes negative.
@@ -28,9 +28,9 @@ def reconcile():
         if account.account_type == Account.Type.USER and running < 0:
             violations.append(f"account {account.account_id}: USER balance is negative ({running})")
 
-    # 2. Per transaction_id: credits must equal debits (each movement is balanced).
+    # 2. Per movement (reference): credits must equal debits (each movement is balanced).
     unbalanced = (
-        LedgerEntry.objects.values("transaction_id")
+        LedgerEntry.objects.values("reference")
         .annotate(
             credits=Coalesce(Sum("amount_minor", filter=Q(direction=D.CREDIT)), 0),
             debits=Coalesce(Sum("amount_minor", filter=Q(direction=D.DEBIT)), 0),
@@ -39,7 +39,7 @@ def reconcile():
     )
     for row in unbalanced:
         violations.append(
-            f"transaction {row['transaction_id']}: not zero-sum "
+            f"movement {row['reference']}: not zero-sum "
             f"(credits={row['credits']}, debits={row['debits']})"
         )
 

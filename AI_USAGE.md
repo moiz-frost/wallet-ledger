@@ -20,7 +20,7 @@ Two rules I enforced throughout, because they materially changed the output qual
    committing to writing code… stop making changes without verifying with me first."*)
 2. **Verify in Docker before every commit.** Nothing was committed until it passed, in the running
    stack: `makemigrations --check` (no drift), the full `pytest` suite, and - for anything on the money
-   path - a live end-to-end run (real transfer → ledger legs → events → status).
+   path - a live end-to-end run (real transfer → ledger entries → events → status).
 
 ## Where AI helped
 
@@ -29,7 +29,7 @@ Two rules I enforced throughout, because they materially changed the output qual
 | Scaffolding | Django project + apps, Docker Compose (web/workers/beat/db/redis), Celery+Redis wiring | Booted the stack; hit `/healthz`; confirmed migrations apply |
 | Double-entry ledger | `post_double_entry`, derived balance, reconciliation job | Concurrency tests + a property test asserting system-wide zero-sum; a raw-SQL `FOR UPDATE` demo |
 | Concurrency & locking | Ascending-id per-row `select_for_update()` lock ordering | Ran N-thread no-double-spend + A→B/B→A deadlock tests on a real DB |
-| Idempotency (3 layers) | Client key unique, ledger-level `UNIQUE(reference,direction)`, inbox PK | Concurrent same-key tests; duplicate-delivery test |
+| Idempotency (2 layers) | Client key in Redis (`SET NX`, 48h TTL), ledger-level `UNIQUE(reference,direction)` | Concurrent same-key tests; duplicate-delivery test |
 | Async pipeline | Transactional outbox + relay + sweeper; split queues | Live crash/recovery run via the sweeper |
 | Dead-letter queue | Outbox `DEAD` cap + replay; poison-task retry cap → terminal FAILED | Unit tests for both paths + drift check |
 | API + docs | DRF endpoints, envelope, OpenAPI/Swagger, README, DESIGN, AGENTS | Live requests; Swagger schema validates clean |

@@ -19,8 +19,7 @@ class AccountFactory(factory.django.DjangoModelFactory):
     class Meta:
         model = Account
 
-    account_id = factory.Sequence(lambda n: f"acc_{n}")
-    account_type = Account.Type.USER
+    account_type = Account.Type.USER  # account_id defaults to a server-generated UUIDv7
     owner = factory.SubFactory(UserFactory)
     currency = "AED"
 

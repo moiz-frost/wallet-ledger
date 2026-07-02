@@ -1,7 +1,7 @@
 # AGENTS.md - Event-Driven Wallet & Ledger Platform
 
 Implementation contract for engineers/agents in this repo. Read before changing code. It records the
-architecture, the data model, and the invariants that MUST NOT be violated. This is a money system:
+architecture, the data model, and the money rules that MUST NOT be violated. This is a money system:
 correctness and auditability beat cleverness. The decision log and rejected alternatives live in
 [DESIGN.md](DESIGN.md); this file is the "how it's built + the rules" companion.
 
@@ -38,23 +38,27 @@ worker and the API call the same service functions** - one body of business logi
 
 ## 4. Data model (4 tables)
 
-**`accounts`** - `id` (UUIDv7 PK), `account_id` (string, **DB-unique**, server-generated `acc_...`),
-`account_type` (`USER`/`SYSTEM`), `owner_id` (FK user, null for SYSTEM), `currency` (char3),
-`status` (`ACTIVE`/`FROZEN`/`CLOSED`), timestamps.
+**`accounts`** - `id` (`BigAutoField`, internal incremental PK), `account_id` (UUIDv7, **DB-unique**,
+server-generated public id), `account_type` (`USER`/`SYSTEM`), `owner_id` (FK user, null for SYSTEM),
+`currency` (char3), `status` (`ACTIVE`/`FROZEN`/`CLOSED`), timestamps.
 
-**`ledger_entries`** - immutable, append-only postings. `id` (bigserial, latest-entry ordering),
-`transaction_id` (UUID, groups the legs of one movement), `reference` (= the creating `transfer_id`,
-same across both legs), `kind` (`TRANSFER`/`TOPUP`/`ADJUSTMENT`), `account_id` (FK), `direction`
-(`DEBIT`/`CREDIT`), `amount_minor` (bigint), `balance_after` (bigint), `currency`, `created_at`.
-Constraints: `UNIQUE(reference, direction)` (ledger-level idempotency) and `CHECK(amount_minor > 0)`.
+**`ledger_entries`** - immutable, append-only postings. `id` (`BigAutoField`, latest-entry ordering),
+`transfer` (FK back to the causing transfer; null for funding/adjustments), `reference` (movement dedup
+key = the transfer's `public_id`, or a funding id; same across both entries of a movement), `kind`
+(`TRANSFER`/`TOPUP`/`ADJUSTMENT`), `account_id` (FK), `direction` (`DEBIT`/`CREDIT`), `amount_minor`
+(bigint), `balance_after` (bigint), `currency`, `created_at`. Constraints: `UNIQUE(reference, direction)`
+(ledger-level idempotency) and `CHECK(amount_minor > 0)`.
 
-**`transfers`** - the saga/job record. `id` (UUIDv7 PK, doubles as the ledger `reference`), sender/
-receiver FKs, `amount_minor`, `currency`, `status` (exactly `PENDING`/`PROCESSING`/`COMPLETED`/
-`FAILED`), `kind`, `failure_reason`, `attempts` (worker retry count), `ledger_transaction_id`,
-timestamps (`created_at`/`updated_at`/`completed_at`). **Idempotency keys live in Redis, not on the row.**
+**`transfers`** - the saga/job record. `id` (`BigAutoField`, internal incremental PK), `public_id`
+(UUIDv7, client-facing id - doubles as the ledger `reference`), sender/receiver FKs, `amount_minor`,
+`currency`, `status` (exactly `PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `kind`, `failure_reason`,
+`attempts` (worker retry count), timestamps (`created_at`/`updated_at`/`completed_at`). The ledger links
+back via the `ledger_entries.transfer` FK - there is no `ledger_transaction_id` column. **Idempotency
+keys live in Redis, not on the row.**
 
 **`outbox_events`** - `id`, `event_id` (UUIDv7), `event_type` (`TransferRequested`/`Completed`/`Failed`),
-`aggregate_id` (the transfer id), `payload`, `status` (`PENDING -> PUBLISHED`; `DEAD` after
+`aggregate_type` (what the event is about, e.g. `transfer`) + `aggregate_id` (that aggregate's public id -
+the audit link back to the transfer), `payload`, `status` (`PENDING -> PUBLISHED`; `DEAD` after
 `OUTBOX_MAX_ATTEMPTS`), `attempts`, `available_at`, `created_at`/`published_at`. **Append-only -> the
 durable audit log** (what/when/why).
 
@@ -65,10 +69,13 @@ Key rules:
   bookkeeping counterweight).
 - **Money is integer minor units** (fils/cents). Never float/Decimal on balances.
 - **DB constraints are minimal by design** (throughput, simpler dumps, shard-friendly). Kept: the two
-  ledger constraints above + `UNIQUE(account_id)`. Everything else is app-enforced: row-local invariants
+  ledger constraints above + `UNIQUE(account_id)`. Everything else is app-enforced: row-local rules
   (amount > 0, owner<->type) in pure validators (`apps/*/validators.py`); stateful rules (no-overdraft,
   currency match) in the service; idempotency in Redis. Reconciliation (§9) verifies the money
-  invariants continuously.
+  rules continuously.
+- **All FKs use `db_constraint=False`** - the account `owner_id` and the `ledger_entries.transfer`
+  references are checked in **app code, not by a DB foreign-key constraint**, so the tables stay
+  **shard-friendly** (related rows can live on different shards with no cross-shard FK to enforce).
 
 ## 5. Idempotency (two layers)
 
@@ -91,7 +98,7 @@ with transaction.atomic():
     for aid in sorted([sender_id, receiver_id]):
         locked[aid] = Account.objects.select_for_update().get(id=aid)
     # 2. re-check under lock: sender ACTIVE and latest balance_after >= amount
-    # 3. write DEBIT + CREDIT legs (same transaction_id, with balance_after)
+    # 3. write DEBIT + CREDIT entries (same reference + transfer FK, with balance_after)
     # 4. set transfers.status + write outbox(TransferCompleted) - SAME txn
 ```
 
@@ -103,7 +110,7 @@ with transaction.atomic():
 - **Debit and credit are inseparable** - both commit or neither; a failed posting rolls back cleanly.
 - **No-overdraft** is enforced in the posting service inside the lock (re-read latest `balance_after`,
   reject a USER debit that would go negative; SYSTEM skips it).
-- **Zero-sum:** per `transaction_id`, `SUM(credit) == SUM(debit)`; verified by reconciliation.
+- **Zero-sum:** per `reference` (per movement), `SUM(credit) == SUM(debit)`; verified by reconciliation.
 
 ## 7. Event-driven pipeline (outbox / relay / sweeper) - as built
 
@@ -119,8 +126,8 @@ with transaction.atomic():
   lock). An unexpected/infra error retries <=5x with backoff, then **dead-letters the transfer to
   `FAILED(processing_error)`** (poison-message cap).
 - **Sweeper** (`sweep_stuck_transfers`, beat every 60s): re-enqueues transfers stuck `PENDING`/
-  `PROCESSING` with `ledger_transaction_id IS NULL` past a threshold (crash / lost-task backstop). Safe
-  because `process_transfer` is idempotent.
+  `PROCESSING` past a threshold (crash / lost-task backstop). Safe because `process_transfer` is
+  idempotent (the ledger `UNIQUE(reference, direction)` stops a re-driven job from double-posting).
 - **Events emitted:** `TransferRequested` -> `TransferCompleted` / `TransferFailed`. `PROCESSING` is a
   status transition, not an emitted event. There is **no inbox** (a future downstream-consumer inbox +
   consumer-ack lifecycle is a natural next step, not built).
@@ -155,7 +162,7 @@ event in the same txn, so state and event never diverge.
 - **Reconciliation** (`apps/ledger/reconciliation.py::reconcile()`, beat + `manage.py reconcile`) is
   distinct from the sweeper: the sweeper recovers *delivery*, reconciliation verifies *integrity*. It
   asserts, from `ledger_entries`: per-account `balance_after` = running signed sum (USER never negative),
-  per-`transaction_id` zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. It logs +
+  per-`reference` (per-movement) zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. It logs +
   returns violations and **never auto-mutates**.
 - A financial event always ends `COMPLETED`/`FAILED` or `DEAD` - never silently dropped. (Insufficient
   funds is a business success that emits `TransferFailed`, not a dead-letter.)
@@ -177,12 +184,12 @@ event in the same txn, so state and event never diverge.
   system of record (what/when/why). Money in minor units; secrets/tokens and PII never logged. Append-only
   is enforced in prod by a restricted DB role (`ops/ledger-append-only.sql`).
 
-## 11. INVARIANTS - never violate
+## 11. MONEY RULES - never violate
 
 1. **Never mutate a balance directly.** Money moves only by writing `ledger_entries`; balance is derived.
 2. **`ledger_entries` is append-only.** Never UPDATE/DELETE a posted entry; corrections are new entries.
    Enforced by service discipline + a restricted prod DB role.
-3. **Debit and credit are one atomic transaction.** Per `transaction_id`, credits == debits.
+3. **Debit and credit are one atomic transaction.** Per `reference` (per movement), credits == debits.
 4. **Lock accounts in ascending id order** - separate `select_for_update().get()` per id, never a single
    `ORDER BY ... FOR UPDATE`. Re-check balance/status inside the lock.
 5. **Every state change emits an outbox event in the same txn.** Never publish to the bus directly.

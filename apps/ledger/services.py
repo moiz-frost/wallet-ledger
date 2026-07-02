@@ -1,7 +1,5 @@
 """Double-entry posting service - the only writer of ledger_entries."""
 
-import uuid
-
 from django.db import transaction
 
 from apps.accounts.models import Account
@@ -12,9 +10,11 @@ from apps.ledger.validators import check_amount_positive
 
 @transaction.atomic
 def post_double_entry(*, reference, kind, debit_account, credit_account, amount_minor,
-                      transaction_id=None, require_active=False):
+                      transfer=None, require_active=False):
     """Atomically append a balanced DEBIT+CREDIT pair (locks both accounts, enforces no-overdraft
-    for USER). require_active rejects a non-ACTIVE account under the lock."""
+    for USER). ``transfer`` links the entries to the causing transfer (null for funding);
+    ``reference`` is the dedup key that makes the posting exactly-once. require_active rejects a
+    non-ACTIVE account under the lock."""
     check_amount_positive(amount_minor)
     if debit_account.id == credit_account.id:
         raise RuleViolationError("debit and credit accounts must differ.")
@@ -34,8 +34,7 @@ def post_double_entry(*, reference, kind, debit_account, credit_account, amount_
     if debit.account_type == Account.Type.USER and debit_after < 0:
         raise InsufficientFundsError(details={"shortfall_minor": -debit_after})
 
-    txn = transaction_id or uuid.uuid7()
-    common = {"transaction_id": txn, "reference": reference, "kind": kind, "currency": debit.currency}
+    common = {"transfer": transfer, "reference": reference, "kind": kind, "currency": debit.currency}
     debit_entry = LedgerEntry.objects.create(
         account=debit, direction=LedgerEntry.Direction.DEBIT,
         amount_minor=amount_minor, balance_after=debit_after, **common,

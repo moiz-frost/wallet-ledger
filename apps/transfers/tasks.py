@@ -14,29 +14,28 @@ STUCK_AFTER_SECONDS = 300
 
 
 @shared_task(bind=True, max_retries=5)
-def process_transfer_task(self, transfer_id):
-    """Process one transfer. Domain outcomes are terminal inside process_transfer; an unexpected
-    (infra) error is retried with backoff, then dead-lettered to FAILED so it can't loop forever."""
+def process_transfer_task(self, public_id):
+    """Process one transfer (by public_id). Domain outcomes are terminal inside process_transfer; an
+    unexpected (infra) error is retried with backoff, then dead-lettered to FAILED so it can't loop."""
     try:
-        process_transfer(str(transfer_id))
+        process_transfer(str(public_id))
     except Exception as exc:
         if self.request.retries >= self.max_retries:
-            dead_letter_transfer(str(transfer_id))  # give up → terminal, alert
+            dead_letter_transfer(str(public_id))  # give up -> terminal, alert
             return
         raise self.retry(exc=exc, countdown=min(60, 2 ** self.request.retries))
 
 
 @shared_task
 def sweep_stuck_transfers():
-    """Backstop: re-enqueue transfers stuck PENDING/PROCESSING with nothing posted."""
+    """Backstop: re-enqueue transfers stuck PENDING/PROCESSING (never reached COMPLETED/FAILED)."""
     cutoff = timezone.now() - timedelta(seconds=STUCK_AFTER_SECONDS)
     stuck = list(
         Transfer.objects.filter(
             Q(status=Transfer.Status.PENDING) | Q(status=Transfer.Status.PROCESSING),
-            ledger_transaction_id__isnull=True,
             updated_at__lt=cutoff,
-        ).values_list("id", flat=True)
+        ).values_list("public_id", flat=True)
     )
-    for transfer_id in stuck:
-        process_transfer_task.delay(str(transfer_id))
+    for public_id in stuck:
+        process_transfer_task.delay(str(public_id))
     return len(stuck)

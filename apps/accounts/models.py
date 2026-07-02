@@ -16,8 +16,8 @@ class Account(models.Model):
         FROZEN = "FROZEN", "Frozen"
         CLOSED = "CLOSED", "Closed"
 
-    id = models.UUIDField(primary_key=True, default=uuid.uuid7, editable=False)
-    account_id = models.CharField(max_length=64, unique=True)  # public id; DB-unique (dedup primitive)
+    id = models.BigAutoField(primary_key=True)  # internal incremental PK
+    account_id = models.UUIDField(default=uuid.uuid7, editable=False, unique=True)  # public, server-generated
     account_type = models.CharField(max_length=8, choices=Type.choices, default=Type.USER)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -25,7 +25,7 @@ class Account(models.Model):
         blank=True,
         on_delete=models.PROTECT,
         related_name="accounts",
-        db_constraint=False,  # referential integrity enforced in the app, not the DB
+        db_constraint=False,  # FK check is app-level, not a DB constraint -> shard-friendly
     )
     currency = models.CharField(max_length=3)
     status = models.CharField(max_length=8, choices=Status.choices, default=Status.ACTIVE)

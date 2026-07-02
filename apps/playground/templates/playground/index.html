@@ -62,7 +62,7 @@
 </header>
 <main>
   <section class="panel">
-    <div class="card"><h3>Happy transfer</h3><p>Fund an account, transfer, watch it complete with balanced debit/credit legs.</p><button data-action="happy">Run</button></div>
+    <div class="card"><h3>Happy transfer</h3><p>Fund an account, transfer, watch it complete with balanced debit/credit entries.</p><button data-action="happy">Run</button></div>
     <div class="card"><h3>Insufficient funds</h3><p>Transfer more than the balance → synchronous 422 reject before enqueue (no transfer row).</p><button data-action="insufficient">Run</button></div>
     <div class="card"><h3>Idempotency replay</h3><p>Same <code>Idempotency-Key</code> twice → 202 then 200, one transfer.</p><button data-action="idempotency">Run</button></div>
     <div class="card"><h3>Concurrency / no double-spend</h3><p>5 parallel transfers, funds for one → exactly one COMPLETED, rest FAILED.</p><button data-action="concurrency">Run</button></div>
@@ -124,12 +124,12 @@ function renderPicture(detail){
   h+='<div class="meta">'+esc(t.sender)+' → '+esc(t.receiver)+' · '+t.amount_minor+' '+esc(t.currency)+' (minor units) · attempts '+t.attempts;
   if(t.failure_reason) h+=' · reason: <b>'+esc(t.failure_reason)+'</b>';
   h+='</div>';
-  h+='<div class="sub">Ledger legs (double-entry)</div>';
+  h+='<div class="sub">Ledger entries (double-entry)</div>';
   if(!detail.ledger.length){ h+='<div class="empty">- none posted -</div>'; }
   else{
-    h+='<table><tr><th>direction</th><th>account</th><th>amount</th><th>balance_after</th><th>transaction_id</th></tr>';
+    h+='<table><tr><th>direction</th><th>account</th><th>amount</th><th>balance_after</th><th>reference</th></tr>';
     for(const e of detail.ledger){
-      h+='<tr><td>'+badge(e.direction)+'</td><td>'+esc(e.account)+'</td><td class="r">'+e.amount_minor+'</td><td class="r">'+e.balance_after+'</td><td class="mono">'+esc(e.transaction_id)+'</td></tr>';
+      h+='<tr><td>'+badge(e.direction)+'</td><td>'+esc(e.account)+'</td><td class="r">'+e.amount_minor+'</td><td class="r">'+e.balance_after+'</td><td class="mono">'+esc(e.reference)+'</td></tr>';
     }
     h+='</table>';
   }
@@ -219,7 +219,7 @@ const SCENARIOS = {
   async reconcile(){
     step('Run ledger reconciliation over the whole database');
     const {json:r}=await reconcileEp();
-    if(r.ok){ line('<div class="card2 ok">Reconciliation OK - all invariants hold: per-account balance walk, per-transaction zero-sum, system-wide credits == debits, no negative USER balance.</div>'); }
+    if(r.ok){ line('<div class="card2 ok">Reconciliation OK - all rules hold: per-account balance walk, per-transaction zero-sum, system-wide credits == debits, no negative USER balance.</div>'); }
     else { line('<div class="card2 err">Violations:<br>'+r.violations.map(esc).join('<br>')+'</div>'); }
   },
 };

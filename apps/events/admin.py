@@ -13,8 +13,9 @@ def replay_dead(modeladmin, request, queryset):
 
 @admin.register(OutboxEvent)
 class OutboxEventAdmin(admin.ModelAdmin):
-    list_display = ("id", "event_type", "aggregate_id", "status", "attempts", "created_at", "published_at")
-    list_filter = ("status", "event_type")
+    list_display = ("id", "event_type", "aggregate_type", "aggregate_id", "status", "attempts",
+                    "created_at", "published_at")
+    list_filter = ("status", "event_type", "aggregate_type")
     search_fields = ("aggregate_id", "event_id")
     ordering = ("-id",)
     readonly_fields = ("event_id", "created_at", "published_at")

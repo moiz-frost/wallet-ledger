@@ -4,7 +4,7 @@ from django.db import models
 
 
 class Transfer(models.Model):
-    """A transfer job/saga record (thin). UUIDv7 id doubles as the ledger reference."""
+    """A transfer job/saga record (thin). The UUIDv7 public_id doubles as the ledger reference."""
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "Pending"
@@ -15,11 +15,12 @@ class Transfer(models.Model):
     class Kind(models.TextChoices):
         TRANSFER = "TRANSFER", "Transfer"
 
-    id = models.UUIDField(primary_key=True, default=uuid.uuid7, editable=False)
+    id = models.BigAutoField(primary_key=True)  # internal incremental PK
+    public_id = models.UUIDField(default=uuid.uuid7, editable=False, unique=True)  # client-facing id + ledger reference
     kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.TRANSFER)
     sender = models.ForeignKey(
         "accounts.Account", on_delete=models.PROTECT, related_name="transfers_sent",
-        db_constraint=False,
+        db_constraint=False,  # app-level FK check -> shard-friendly
     )
     receiver = models.ForeignKey(
         "accounts.Account", on_delete=models.PROTECT, related_name="transfers_received",
@@ -30,7 +31,6 @@ class Transfer(models.Model):
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     failure_reason = models.CharField(max_length=255, blank=True, default="")
     attempts = models.PositiveIntegerField(default=0)  # worker processing attempts (redelivery/retry count)
-    ledger_transaction_id = models.UUIDField(null=True, blank=True)  # set once posted to the ledger
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     completed_at = models.DateTimeField(null=True, blank=True)
@@ -40,4 +40,4 @@ class Transfer(models.Model):
         indexes = [models.Index(fields=["status"], name="transfer_status")]
 
     def __str__(self):
-        return f"transfer {self.amount_minor} {self.currency} [{self.status}]"
+        return f"transfer {self.public_id} {self.amount_minor} {self.currency} [{self.status}]"

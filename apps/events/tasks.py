@@ -31,7 +31,7 @@ def relay_outbox():
         for event in events:
             try:
                 if event.event_type == "TransferRequested":
-                    process_transfer_task.delay(event.payload["transfer_id"])
+                    process_transfer_task.delay(event.aggregate_id)  # aggregate_id = transfer public_id
                 event.status = OutboxEvent.Status.PUBLISHED
                 event.published_at = timezone.now()
                 event.save(update_fields=["status", "published_at"])

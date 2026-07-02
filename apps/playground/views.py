@@ -43,15 +43,13 @@ def _balance(account):
 
 def _provision(fund):
     """Create a demo user + token + system/sender/receiver accounts; fund the sender."""
-    sfx = _sfx()
-    user = get_user_model().objects.create(username=f"demo_{sfx}")
+    user = get_user_model().objects.create(username=f"demo_{_sfx()}")
     token = Token.objects.create(user=user).key
-    system = Account.objects.create(
-        account_id=f"sys_{sfx}", account_type=Account.Type.SYSTEM, currency="AED")
-    sender = Account.objects.create(account_id=f"snd_{sfx}", owner=user, currency="AED")
-    receiver = Account.objects.create(account_id=f"rcv_{sfx}", owner=user, currency="AED")
+    system = Account.objects.create(account_type=Account.Type.SYSTEM, currency="AED")
+    sender = Account.objects.create(owner=user, currency="AED")
+    receiver = Account.objects.create(owner=user, currency="AED")
     if fund:
-        post_double_entry(reference=f"seed-{sfx}", kind=LedgerEntry.Kind.TOPUP,
+        post_double_entry(reference=f"seed-{system.account_id}", kind=LedgerEntry.Kind.TOPUP,
                           debit_account=system, credit_account=sender, amount_minor=fund)
     return token, sender, receiver
 
@@ -69,8 +67,8 @@ def bootstrap(request):
     token, sender, receiver = _provision(fund)
     return JsonResponse({
         "token": token,
-        "sender": {"account_id": sender.account_id, "balance_minor": _balance(sender)},
-        "receiver": {"account_id": receiver.account_id, "balance_minor": _balance(receiver)},
+        "sender": {"account_id": str(sender.account_id), "balance_minor": _balance(sender)},
+        "receiver": {"account_id": str(receiver.account_id), "balance_minor": _balance(receiver)},
         "currency": "AED",
     })
 
@@ -86,10 +84,10 @@ def stuck(request):
         sender=sender, receiver=receiver, amount_minor=25000, currency="AED",
         status=Transfer.Status.PROCESSING, attempts=1,
     )
-    old = timezone.now() - timedelta(seconds=600)  # older than STUCK_AFTER_SECONDS → sweep-eligible
+    old = timezone.now() - timedelta(seconds=600)  # older than STUCK_AFTER_SECONDS -> sweep-eligible
     Transfer.objects.filter(id=t.id).update(updated_at=old)
-    return JsonResponse({"token": token, "transfer_id": str(t.id),
-                         "sender": sender.account_id, "receiver": receiver.account_id})
+    return JsonResponse({"token": token, "transfer_id": str(t.public_id),
+                         "sender": str(sender.account_id), "receiver": str(receiver.account_id)})
 
 
 @_dev_only
@@ -115,31 +113,29 @@ def reconcile_view(request):
 
 
 @_dev_only
-def transfer_detail(request, transfer_id):
-    """Full picture for one transfer: the row + its ledger legs + its outbox events."""
-    t = Transfer.objects.filter(id=transfer_id).select_related("sender", "receiver").first()
+def transfer_detail(request, public_id):
+    """Full picture for one transfer: the row + its ledger entries + its outbox events."""
+    t = Transfer.objects.filter(public_id=public_id).select_related("sender", "receiver").first()
     if t is None:
         raise Http404()
-    legs = [
-        {"direction": e.direction, "account": e.account.account_id, "amount_minor": e.amount_minor,
-         "balance_after": e.balance_after, "transaction_id": str(e.transaction_id),
-         "created_at": e.created_at.isoformat()}
-        for e in LedgerEntry.objects.filter(reference=str(t.id)).select_related("account").order_by("id")
+    entries = [
+        {"direction": e.direction, "account": str(e.account.account_id), "amount_minor": e.amount_minor,
+         "balance_after": e.balance_after, "reference": e.reference, "created_at": e.created_at.isoformat()}
+        for e in LedgerEntry.objects.filter(transfer=t).select_related("account").order_by("id")
     ]
     events = [
         {"event_type": e.event_type, "status": e.status, "created_at": e.created_at.isoformat()}
-        for e in OutboxEvent.objects.filter(aggregate_id=str(t.id)).order_by("id")
+        for e in OutboxEvent.objects.filter(aggregate_id=str(t.public_id)).order_by("id")
     ]
     return JsonResponse({
         "transfer": {
-            "transfer_id": str(t.id), "status": t.status, "kind": t.kind,
-            "sender": t.sender.account_id, "receiver": t.receiver.account_id,
+            "transfer_id": str(t.public_id), "status": t.status, "kind": t.kind,
+            "sender": str(t.sender.account_id), "receiver": str(t.receiver.account_id),
             "amount_minor": t.amount_minor, "currency": t.currency,
             "failure_reason": t.failure_reason, "attempts": t.attempts,
-            "ledger_transaction_id": str(t.ledger_transaction_id) if t.ledger_transaction_id else None,
             "created_at": t.created_at.isoformat(),
             "completed_at": t.completed_at.isoformat() if t.completed_at else None,
         },
-        "ledger": legs,
+        "ledger": entries,
         "events": events,
     })

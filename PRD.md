@@ -81,7 +81,7 @@ in `DESIGN.md` as extension points, not built.
 
 | Area | Requirement |
 |---|---|
-| **Correctness / consistency** | The G1 invariants hold **continuously**; reconciliation runs on a schedule and reports 0 discrepancies. No partial updates (debit+credit are one transaction). |
+| **Correctness / consistency** | The G1 money rules hold **continuously**; reconciliation runs on a schedule and reports 0 discrepancies. No partial updates (debit+credit are one transaction). |
 | **Concurrency** | Given an account funded for exactly one transfer, **N** concurrent transfers yield **exactly 1** `COMPLETED` and `N−1` `FAILED`; **0** double-spends; deadlock-free under concurrent `A→B` / `B→A`. |
 | **Delivery semantics** | At-least-once delivery + idempotent consumers ⇒ **exactly-once effect**; **0** financial events silently dropped (each ends `COMPLETED`/`FAILED` or `dead`+alert). |
 | **Performance (targets)** | `POST /transfers` (sync path: validate + 2 inserts) **p99 < 200 ms**; balance/status reads **p99 < 100 ms**; worker settles a transfer **p99 < 1 s** under normal load. |
@@ -108,7 +108,7 @@ trade-offs) in [`DESIGN.md`](DESIGN.md).
 | AC1 | Account funded for 1; N concurrent transfers → **exactly 1** `COMPLETED`, balance never `< 0` | `test_concurrent_debits_cannot_double_spend`, `test_ledger_stays_consistent_under_concurrent_transfers` |
 | AC2 | Same `Idempotency-Key` sent concurrently → **1** transfer, all responses share its id | `test_concurrent_same_idempotency_key_creates_one_transfer` |
 | AC3 | Worker crashes mid-processing → no partial/double posting; transfer recovers | `test_sweeper_recovers_crashed_processing_transfer`, `test_process_idempotent_on_redelivery` |
-| AC4 | Random workload of concurrent transfers + failures → all G1 invariants hold | `test_ledger_stays_consistent_under_concurrent_transfers` |
+| AC4 | Random workload of concurrent transfers + failures → all G1 money rules hold | `test_ledger_stays_consistent_under_concurrent_transfers` |
 | AC5 | Balance gone by processing time → `FAILED(insufficient_funds)`; balances unchanged | `test_process_marks_failed_when_funds_gone` |
 | AC6 | Same key + different body → `409`; own account only → `403`; malformed body → `422` | `test_api_idempotency_key_conflict_on_different_body`, `test_api_cannot_transfer_from_unowned_account`, `test_drf_validation_error_is_422_with_details` |
 | AC7 | Status endpoint only ever returns the four brief states | enforced by the `Transfer.Status` enum (no dedicated test) |
@@ -124,7 +124,7 @@ Poison-message and dead-letter handling add: `test_process_transfer_task_dead_le
 | 0 - Scaffold | Project, compose, CI, app skeletons | Env drift → docker-compose + pinned deps |
 | 1 - Ledger core | Accounts, `ledger_entries`, atomic posting service | Incorrect locking → ascending-id `FOR UPDATE` + concurrency tests before any API |
 | 2 - Transfer flow | Idempotent initiate (202), worker, outbox, events | Lost/duplicate processing → outbox + ledger `UNIQUE(reference,direction)` proven by crash/redelivery tests |
-| 3 - Recovery | Sweeper, dead-letter, reconciliation | Silent drift → reconciliation invariant job + alerting |
+| 3 - Recovery | Sweeper, dead-letter, reconciliation | Silent drift → reconciliation rule-check job + alerting |
 | 4 - Security | Auth, ownership (in the service), rate limiting | IDOR / abuse → ownership checks + throttling tests |
 | 6 - Docs/obs | README, AI_USAGE; observability (deferred) | Unverifiable claims → tests + reconciliation are the evidence |
 
