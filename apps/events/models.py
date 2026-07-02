@@ -30,23 +30,3 @@ class OutboxEvent(models.Model):
 
     def __str__(self):
         return f"{self.event_type} [{self.status}] agg={self.aggregate_id}"
-
-
-class InboxEvent(models.Model):
-    """Consumer dedup/ack - composite PK (event_id, consumer). Scaffolding; no consumer wired yet."""
-
-    pk = models.CompositePrimaryKey("event_id", "consumer")
-    event_id = models.UUIDField()
-    consumer = models.CharField(max_length=64)
-    processed_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        db_table = "inbox_events"
-
-    def save(self, *args, **kwargs):
-        # Insert-only: force INSERT so a redelivery hits the composite-PK violation, not an UPDATE.
-        kwargs.setdefault("force_insert", True)
-        super().save(*args, **kwargs)
-
-    def __str__(self):
-        return f"{self.consumer} <- {self.event_id}"

@@ -19,7 +19,3 @@ class OutboxEventAdmin(admin.ModelAdmin):
     ordering = ("-id",)
     readonly_fields = ("event_id", "created_at", "published_at")
     actions = [replay_dead]
-
-
-# InboxEvent has a composite PK (scaffolding, no rows yet) - Django admin support for composite
-# PKs is limited, so it is intentionally not registered here.
