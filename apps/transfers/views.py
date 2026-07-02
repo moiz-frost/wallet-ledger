@@ -1,11 +1,13 @@
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
-from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.common.api_helpers import account_or_404
+from apps.common.permissions import HasIdempotencyKey, IsTransferParty
 from apps.common.throttling import TransfersRateThrottle
 from apps.transfers.models import Transfer
 from apps.transfers.serializers import TransferCreateSerializer, TransferSerializer
@@ -27,12 +29,10 @@ from apps.transfers.services import initiate_transfer
     },
 )
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, HasIdempotencyKey])  # HasIdempotencyKey -> 400 if header missing
 @throttle_classes([TransfersRateThrottle])
 def create_transfer(request):
-    idempotency_key = request.headers.get("Idempotency-Key")
-    if not idempotency_key:
-        raise ParseError("Idempotency-Key header is required.")  # → 400 bad_request
+    idempotency_key = request.headers.get("Idempotency-Key")  # presence guaranteed by HasIdempotencyKey
     serializer = TransferCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)  # → 422 validation_error
     data = serializer.validated_data
@@ -46,13 +46,15 @@ def create_transfer(request):
     return Response(body, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK)
 
 
-@extend_schema(summary="Get a transfer", responses={200: TransferSerializer})
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def transfer_detail(request, public_id):
-    transfer = Transfer.objects.select_related("sender", "receiver").filter(public_id=public_id).first()
-    if transfer is None:
-        raise NotFound("Transfer not found.")
-    if request.user.id not in (transfer.sender.owner_id, transfer.receiver.owner_id):
-        raise PermissionDenied("You are not a party to this transfer.")
-    return Response(TransferSerializer(transfer).data)
+class TransferDetailView(APIView):
+    """Get a transfer. The caller must be a party to it (sender or receiver), enforced by IsTransferParty."""
+
+    permission_classes = [IsAuthenticated, IsTransferParty]
+
+    @extend_schema(summary="Get a transfer", responses={200: TransferSerializer})
+    def get(self, request, public_id):
+        transfer = Transfer.objects.select_related("sender", "receiver").filter(public_id=public_id).first()
+        if transfer is None:
+            raise NotFound("Transfer not found.")           # 404 before the party check
+        self.check_object_permissions(request, transfer)    # 403 via IsTransferParty
+        return Response(TransferSerializer(transfer).data)
