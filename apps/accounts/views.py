@@ -28,9 +28,8 @@ LEDGER_PAGE = 50
 def create_account(request):
     serializer = AccountCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)  # → 422 validation_error
-    data = serializer.validated_data
-    account = services.create_account(  # → 409 account_exists on duplicate account_id
-        account_id=data["account_id"], currency=data["currency"], owner_id=request.user.id)
+    account = services.create_account(  # account_id is generated server-side
+        currency=serializer.validated_data["currency"], owner_id=request.user.id)
     return Response({
         "account_id": account.account_id,
         "currency": account.currency,
