@@ -245,10 +245,10 @@ stateDiagram-v2
 ```
 
 A financial operation always ends `COMPLETED`, `FAILED`, or (for its event) `DEAD` - never silently
-dropped. One defensive edge: a worker task handed a `public_id` with **no** `Transfer` row raises
-`Transfer.DoesNotExist`, retries, then gives up with nothing to mark and no alert - the sole
-"silently dropped" path. It writes no ledger rows, so reconciliation is unaffected, and in normal
-operation the relay/sweeper only ever enqueue ids that were committed, so it is unreachable.
+dropped. Defensive edge: a worker task handed a `public_id` with **no** `Transfer` row (unreachable in
+normal operation - the relay/sweeper only enqueue ids that were committed) is **logged as an error and
+dropped immediately** rather than retried, since it can never succeed; it writes no ledger rows, so
+reconciliation is unaffected. Covered by `test_process_unknown_public_id_is_dropped_not_retried`.
 
 ## Idempotency, in layers
 

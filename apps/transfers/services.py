@@ -103,7 +103,12 @@ def process_transfer(public_id):
     """Worker path - exactly-once posting via the ledger UNIQUE(reference, direction); failures
     deduped by a compare-and-set on status. Keyed on the transfer's public_id (= the ledger reference)."""
     set_correlation_id(str(public_id))  # no HTTP request in the worker - key logs by transfer
-    transfer = Transfer.objects.select_related("sender", "receiver").get(public_id=public_id)
+    try:
+        transfer = Transfer.objects.select_related("sender", "receiver").get(public_id=public_id)
+    except Transfer.DoesNotExist:
+        # A missing row can never succeed; log + drop instead of retrying into a silent no-op.
+        logger.error("process_transfer: no transfer for public_id=%s, dropping", public_id)
+        return None
     if transfer.status in (Transfer.Status.COMPLETED, Transfer.Status.FAILED):
         return transfer  # already finalised -> no-op
 

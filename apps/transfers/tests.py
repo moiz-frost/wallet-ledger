@@ -1,5 +1,6 @@
 import random
 import threading
+import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -156,6 +157,14 @@ def test_process_idempotent_on_redelivery():
     assert _balance(sender) == 700
     assert LedgerEntry.objects.filter(reference=str(transfer.public_id)).count() == 2  # one debit + one credit
     assert OutboxEvent.objects.filter(event_type="TransferCompleted").count() == 1
+
+
+@pytest.mark.django_db
+def test_process_unknown_public_id_is_dropped_not_retried():
+    # A task for a public_id with no Transfer row is logged and dropped (returns), never raising - so the
+    # task doesn't retry into a silent no-op. Guards the "never silently dropped" property.
+    assert process_transfer(str(uuid.uuid4())) is None
+    assert Transfer.objects.count() == 0
 
 
 @pytest.mark.django_db
