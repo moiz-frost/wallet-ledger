@@ -85,7 +85,7 @@ and reusable by the worker.
 
 ## 3. Data Modelling
 
-### Schema (3 tables, one schema)
+### Schema (4 tables, one schema)
 
 - **`accounts`** - `id`, public `account_id` (**DB-unique**, server-generated `acc_…`), `account_type`
   (`USER`/`SYSTEM`), `owner_id`, `currency`, `status` (`ACTIVE`/`FROZEN`/`CLOSED`).
