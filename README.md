@@ -74,6 +74,7 @@ Interactive: **Swagger UI at http://localhost:8000/api/v1/docs/** (OpenAPI schem
 
 | Method | Path | Purpose | Auth | Returns |
 |---|---|---|---|---|
+| `POST` | `/accounts/` | create an account (owned by caller, unique `account_id`) | user | `201` (`409` if taken) |
 | `POST` | `/transfers/` | initiate transfer (idempotent, async) | owner of sender | `202` (`200` on replay) |
 | `GET` | `/transfers/{id}/` | transfer status | party | `200` |
 | `GET` | `/accounts/{id}/balance/` | current balance | owner | `200` |
@@ -93,8 +94,8 @@ Error codes → HTTP: `bad_request` 400 · `validation_error` / `rule_violation`
 ## Assumptions
 
 1. **Same-currency only** (no FX) — currency is validated synchronously before enqueue.
-2. **Accounts are provisioned out-of-band** (admin / seed / playground); there is no public
-   create-account or registration API in scope. Wallets are funded from a SYSTEM clearing account.
+2. **Accounts are created via `POST /accounts`** (owned by the caller) or admin/seed; there is no
+   separate user-registration flow in scope. Wallets are funded from a SYSTEM clearing account.
 3. **Auth is a simple token** (per the brief) — no registration, refresh, or RBAC; one token = one user.
 4. **Money is integer minor units** (fils/cents); the client sends `amount_minor`. No float/decimal money.
 5. **Single Postgres primary, single region** — strong consistency over throughput; read replicas /

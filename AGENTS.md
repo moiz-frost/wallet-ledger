@@ -509,9 +509,9 @@ All responses use the §15 envelope.
 Only the **core transfer** is async (brief requirement). `topup`/`reverse` are synchronous admin
 operations that call the **same posting service** and emit audit events.
 
-**Implemented in this build:** `GET /accounts/{id}/balance`, `GET /accounts/{id}/ledger`,
-`POST /transfers`, `GET /transfers/{id}`, plus `GET /api/v1/schema` (OpenAPI 3) and `/api/v1/docs`
-(Swagger UI). `POST /accounts`, `topup`, and `reverse` are designed-for, not built in this take-home.
+**Implemented in this build:** `POST /accounts`, `GET /accounts/{id}/balance`,
+`GET /accounts/{id}/ledger`, `POST /transfers`, `GET /transfers/{id}`, plus `GET /api/v1/schema`
+(OpenAPI 3) and `/api/v1/docs` (Swagger UI). `topup` and `reverse` are designed-for, not built.
 
 **Transfer ids are UUIDv7** (time-ordered), not a `txf_`-prefixed string — the API returns the raw UUID.
 
@@ -532,7 +532,7 @@ key **replays the original** (`200`), not an error.
 
 ### Service layer (business logic ≠ application logic)
 Business logic lives in **service functions/objects**, never in views or serializers:
-- `accounts/services.py` — `create_account()`, `get_balance()`
+- `accounts/services.py` — `create_account()` (balance is derived from the ledger, not a service call)
 - `ledger/services.py` — `post_double_entry(reference, kind, legs)` (the atomic, locked posting)
 - `transfers/services.py` — `initiate_transfer(...)`, `process_transfer(transfer_id)`, `dead_letter_transfer(...)` (`reverse_transfer` designed, not built)
 - `events/tasks.py` — `relay_outbox` (publish + dead-letter); `transfers/tasks.py` — `sweep_stuck_transfers`; `ledger/reconciliation.py` — `reconcile`

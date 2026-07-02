@@ -87,8 +87,8 @@ and reusable by the worker.
 
 ### Schema (5 tables, one schema)
 
-- **`accounts`** — `id`, public `account_id` (indexed, app-enforced-unique — no DB unique constraint),
-  `account_type` (`USER`/`SYSTEM`), `owner_id`, `currency`, `status` (`ACTIVE`/`FROZEN`/`CLOSED`).
+- **`accounts`** — `id`, public `account_id` (**DB-unique**), `account_type` (`USER`/`SYSTEM`),
+  `owner_id`, `currency`, `status` (`ACTIVE`/`FROZEN`/`CLOSED`).
 - **`ledger_entries`** — *immutable, append-only* postings: `id`, `transaction_id` (groups the legs of
   one movement), `reference` (the originating `transfer_id`), `kind`, `account_id`, `direction`
   (`DEBIT`/`CREDIT`), `amount_minor`, `balance_after`, `currency`, `created_at`. Append-only is enforced
@@ -177,10 +177,12 @@ sweeper (beat)
   `TransferFailed` in the **same transaction**, so state and event never diverge. `PROCESSING` is a
   status transition (observable on the transfer row), not a separate emitted event. The status API
   returns exactly the brief's four values.
-- **Reversal** is a separate movement: `POST /transfers/{id}/reverse` creates a new `transfers` row
-  (`kind=REVERSAL`, `reverses_transfer_id` → the original) and posts a compensating ledger movement
-  (legs swapped), emitting `TransferReversed`. The original transfer is untouched.
-- Topup emits `TopupCompleted`; all events are written via the outbox in the same txn as the change.
+- **Reversal** *(designed, not built — see §1 scope)* would be a separate movement:
+  `POST /transfers/{id}/reverse` creates a new `transfers` row (`kind=REVERSAL`, `reverses_transfer_id`
+  → the original) and posts a compensating ledger movement (legs swapped), emitting `TransferReversed`.
+  The original transfer is untouched.
+- Topup *(designed, not built)* would emit `TopupCompleted`; all events are written via the outbox in
+  the same txn as the change.
 
 ---
 
@@ -300,7 +302,7 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 **Audit design** — the immutable `ledger_entries` (the financial record: what/when, debit/credit,
 counterparty) plus the append-only `outbox_events` (the process record: every state-change event with
 its payload and timestamp) together reconstruct **what happened, when, and why**, end to end. Manual
-admin actions (topup/reverse) are captured as events with the acting principal.
+admin actions (topup/reverse, designed) would be captured as events with the acting principal — an `actor` field on the audit event is designed, not yet added.
 
 **Data protection & compliance** — money in integer minor units; minimize PII in event payloads;
 secrets/tokens never logged; the ledger/outbox are the system of record and are archived (never
