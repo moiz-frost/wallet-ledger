@@ -4,7 +4,7 @@ An event-driven wallet backend: asynchronous, idempotent account-to-account tran
 
 Architecture, data-model rationale, event flow, failure handling, scaling, and security are in [DESIGN.md](DESIGN.md). `AGENTS.md` is the implementation contract (money rules + exact schema).
 
-[document.pdf](document.pdf) is the full documentation as a single PDF: this README, DESIGN, AGENTS, transfer flows, testing guide, and AI usage, with rendered diagrams.
+[document.pdf](document.pdf) bundles the mandatory deliverables as a single PDF: this README, the design document, and the AI usage disclosure.
 
 ## Setup
 
