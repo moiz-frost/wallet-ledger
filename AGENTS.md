@@ -36,7 +36,7 @@ One project, one schema; apps may reference each other (FKs use `db_constraint=F
 emits a domain event via the **outbox** in the same DB txn -> a durable, ordered audit trail. **The
 worker and the API call the same service functions** - one body of business logic, two entry points.
 
-## 4. Data model (4 tables)
+## 4. Data model (5 tables)
 
 **`accounts`** - `id` (`BigAutoField`, internal incremental PK), `account_id` (UUIDv7, **DB-unique**,
 server-generated public id), `account_type` (`USER`/`SYSTEM`), `owner_id` (FK user, null for SYSTEM),
@@ -61,6 +61,10 @@ keys live in Redis, not on the row.**
 the audit link back to the transfer), `payload`, `status` (`PENDING -> PUBLISHED`; `DEAD` after
 `OUTBOX_MAX_ATTEMPTS`), `attempts`, `available_at`, `created_at`/`published_at`. **Append-only -> the
 durable audit log** (what/when/why).
+
+**`reconciliation_runs`** - append-only audit trail of each reconciliation pass: `id`, `created_at`,
+`ok`, `violation_count`, `violations` (JSON). Written by `reconcile_task` (beat) and `manage.py
+reconcile` via `ReconciliationRun.record(...)` - `reconcile()` itself stays pure.
 
 Key rules:
 - **Balance is derived**, not stored: `balance(account)` = `balance_after` of its latest entry (0 if none).
@@ -162,8 +166,9 @@ event in the same txn, so state and event never diverge.
 - **Reconciliation** (`apps/ledger/reconciliation.py::reconcile()`, beat + `manage.py reconcile`) is
   distinct from the sweeper: the sweeper recovers *delivery*, reconciliation verifies *integrity*. It
   asserts, from `ledger_entries`: per-account `balance_after` = running signed sum (USER never negative),
-  per-`reference` (per-movement) zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. It logs +
-  returns violations and **never auto-mutates**.
+  per-`reference` (per-movement) zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. Each
+  run persists a `reconciliation_runs` audit row; on violations it also logs an error. It returns the
+  violations and **never auto-mutates**.
 - A financial event always ends `COMPLETED`/`FAILED` or `DEAD` - never silently dropped. (Insufficient
   funds is a business success that emits `TransferFailed`, not a dead-letter.)
 - **Reversal** (undo a completed transfer) is out of scope; it would be a **new** compensating transfer,

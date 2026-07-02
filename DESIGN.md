@@ -85,7 +85,7 @@ and reusable by the worker.
 
 ## 3. Data Modelling
 
-### Schema (4 tables, one schema)
+### Schema (5 tables, one schema)
 
 - **`accounts`** - `id` (internal incremental PK, `BigAutoField`), public `account_id` (**DB-unique**,
   server-generated UUIDv7), `account_type` (`USER`/`SYSTEM`), `owner_id`, `currency`, `status`
@@ -104,6 +104,10 @@ and reusable by the worker.
   is about and its public id - the audit-trail link back to the transfer), `payload`, `status`
   (`PENDING → PUBLISHED`; `DEAD` after `OUTBOX_MAX_ATTEMPTS` failed publishes), `attempts`,
   `available_at` (backoff), timestamps. **Append-only - also the durable audit log.**
+- **`reconciliation_runs`** - append-only audit trail of each reconciliation pass: `id`, `created_at`,
+  `ok`, `violation_count`, `violations` (JSON). Written by the beat task and `manage.py reconcile` (not
+  by `reconcile()` itself, which stays pure); it makes "the check ran at T and found X" durable and
+  queryable (Django admin), not just a log line.
 
 **DB constraints are deliberately minimal** (for write throughput, simpler dumps, and shard-friendliness).
 The retained ones: `UNIQUE(account_id)` (public id), `UNIQUE(reference, direction)` on `ledger_entries`
@@ -218,9 +222,10 @@ half-done work.
   dropped. (Insufficient funds is a *business success* that emits `TransferFailed`, not a dead-letter.)
 - **Reconciliation** (Celery beat, distinct from the sweeper - it verifies *integrity*, not delivery):
   asserts every account `balance == SUM(credits) − SUM(debits)`, per-`reference` (per-movement) zero-sum, and
-  **system-wide `SUM(credits) == SUM(debits)` per currency** (no money created/destroyed). On any
-  mismatch it **logs an error** (the hook for a metric/alert) and returns the violations; it **never
-  auto-mutates**.
+  **system-wide `SUM(credits) == SUM(debits)` per currency** (no money created/destroyed). Every run
+  persists a **`reconciliation_runs`** row (ok / count / the violation list) as a durable, admin-queryable
+  audit trail; on any mismatch it also **logs an error** (the hook for a metric/alert) and returns the
+  violations. It **never auto-mutates** the ledger.
 
 **Correctness guarantees:** no partial updates (atomic txn); no double-spend (lock + re-check at
 posting); no lost or double-applied transfer (outbox + ledger `UNIQUE(reference,direction)`); no negative USER balance (in-lock service

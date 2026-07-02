@@ -63,3 +63,27 @@ class LedgerEntry(models.Model):
         """Derived balance: balance_after of the account's latest entry (0 if none)."""
         last = cls.objects.filter(account_id=account_id).order_by("-id").first()
         return last.balance_after if last else 0
+
+
+class ReconciliationRun(models.Model):
+    """Durable, append-only audit record of one reconciliation pass: proves the check ran and what it
+    found. reconcile() stays pure (never mutates); the callers persist a row here."""
+
+    id = models.BigAutoField(primary_key=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    ok = models.BooleanField()  # True = no violations
+    violation_count = models.PositiveIntegerField()
+    violations = models.JSONField(default=list)  # the violation strings (empty when ok)
+
+    class Meta:
+        db_table = "reconciliation_runs"
+        indexes = [models.Index(fields=["-created_at"], name="recon_run_latest")]
+
+    def __str__(self):
+        return f"reconciliation run {self.id}: {'OK' if self.ok else f'{self.violation_count} violation(s)'}"
+
+    @classmethod
+    def record(cls, violations):
+        """Persist the outcome of a reconcile() call as an audit row."""
+        return cls.objects.create(
+            ok=not violations, violation_count=len(violations), violations=list(violations))

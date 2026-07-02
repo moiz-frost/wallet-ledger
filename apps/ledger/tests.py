@@ -7,9 +7,10 @@ from apps.accounts.factories import AccountFactory
 from apps.accounts.models import Account
 from apps.common.exceptions import InsufficientFundsError, RuleViolationError
 from apps.ledger.factories import LedgerEntryFactory
-from apps.ledger.models import LedgerEntry
+from apps.ledger.models import LedgerEntry, ReconciliationRun
 from apps.ledger.reconciliation import reconcile
 from apps.ledger.services import post_double_entry
+from apps.ledger.tasks import reconcile_task
 from apps.ledger.validators import check_amount_positive
 
 
@@ -278,6 +279,30 @@ def test_reconcile_detects_negative_user_balance():
     LedgerEntryFactory(account=b, reference="n", direction=LedgerEntry.Direction.CREDIT,
                        amount_minor=100, balance_after=100)
     assert any("negative" in v for v in reconcile())
+
+
+# --- reconciliation reporting: durable ReconciliationRun audit trail ------------
+
+@pytest.mark.django_db
+def test_reconcile_task_records_healthy_run():
+    n = reconcile_task()  # empty ledger is trivially consistent
+    assert n == 0
+    run = ReconciliationRun.objects.latest("id")
+    assert run.ok is True and run.violation_count == 0 and run.violations == []
+
+
+@pytest.mark.django_db
+def test_reconcile_task_records_violations():
+    a = AccountFactory()
+    LedgerEntryFactory(account=a, reference="c1", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=100, balance_after=100)
+    LedgerEntryFactory(account=a, reference="c2", direction=LedgerEntry.Direction.CREDIT,
+                       amount_minor=100, balance_after=999)  # corrupt balance_after
+    n = reconcile_task()
+    assert n >= 1
+    run = ReconciliationRun.objects.latest("id")
+    assert run.ok is False and run.violation_count == n and len(run.violations) == n
+    assert any("balance_after" in v for v in run.violations)  # the details are captured, not just a count
 
 
 # Note: append-only is enforced by service discipline (this is the only writer) + a restricted
