@@ -44,6 +44,14 @@ def test_duplicate_reference_direction_rejected():
         LedgerEntryFactory(account=account, reference="dup", direction=LedgerEntry.Direction.DEBIT)
 
 
+@pytest.mark.django_db
+def test_ledger_amount_must_be_positive_at_db():
+    # DB CHECK guards financial integrity even against an out-of-band writer.
+    account = AccountFactory()
+    with pytest.raises(IntegrityError), transaction.atomic():
+        LedgerEntryFactory(account=account, reference="zero", amount_minor=0)
+
+
 # --- validators: pure, no DB ---------------------------------------------------
 
 def test_amount_must_be_positive():

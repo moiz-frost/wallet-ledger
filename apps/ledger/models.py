@@ -40,6 +40,10 @@ class LedgerEntry(models.Model):
             models.UniqueConstraint(
                 fields=["reference", "direction"], name="uq_ledger_reference_direction"
             ),
+            # Financial integrity guaranteed at the DB, not just the validators: amount is a magnitude.
+            models.CheckConstraint(
+                condition=models.Q(amount_minor__gt=0), name="ck_ledger_amount_positive"
+            ),
         ]
         indexes = [
             models.Index(fields=["account", "-id"], name="ledger_account_latest"),
