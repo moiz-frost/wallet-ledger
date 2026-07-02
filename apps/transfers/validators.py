@@ -1,4 +1,4 @@
-"""Transfer domain pre-checks — pure functions, raise RuleViolationError."""
+"""Transfer domain pre-checks - pure functions, raise RuleViolationError."""
 
 from apps.accounts.models import Account
 from apps.common.exceptions import RuleViolationError

@@ -1,4 +1,4 @@
-"""DEBUG-only interactive tester. Every endpoint 404s when DEBUG=False — never exposed in prod."""
+"""DEBUG-only interactive tester. Every endpoint 404s when DEBUG=False - never exposed in prod."""
 
 import uuid
 from datetime import timedelta

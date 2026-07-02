@@ -1,4 +1,4 @@
-"""Account domain validators — pure functions, raise RuleViolationError."""
+"""Account domain validators - pure functions, raise RuleViolationError."""
 
 from apps.accounts.models import Account
 from apps.common.exceptions import RuleViolationError

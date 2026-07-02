@@ -450,7 +450,7 @@ def test_ledger_stays_consistent_under_concurrent_transfers():
                                             amount_minor=amount, currency="AED", idempotency_key=key)
             process_transfer(transfer.id)
         except InsufficientFundsError:
-            pass  # rejected at the sync fast-check — fine
+            pass  # rejected at the sync fast-check - fine
         finally:
             connection.close()
 

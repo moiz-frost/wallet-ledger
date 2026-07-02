@@ -21,5 +21,5 @@ class OutboxEventAdmin(admin.ModelAdmin):
     actions = [replay_dead]
 
 
-# InboxEvent has a composite PK (scaffolding, no rows yet) — Django admin support for composite
+# InboxEvent has a composite PK (scaffolding, no rows yet) - Django admin support for composite
 # PKs is limited, so it is intentionally not registered here.

@@ -1,4 +1,4 @@
-"""Double-entry posting service — the only writer of ledger_entries."""
+"""Double-entry posting service - the only writer of ledger_entries."""
 
 import uuid
 

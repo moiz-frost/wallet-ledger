@@ -31,7 +31,7 @@ class InsufficientFundsError(DomainError):
 
 
 class ConflictError(DomainError):
-    """409 — a uniqueness/idempotency conflict (pass a specific ``code`` per call site)."""
+    """409 - a uniqueness/idempotency conflict (pass a specific ``code`` per call site)."""
 
     code = "conflict"
     status_code = 409

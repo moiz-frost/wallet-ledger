@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 @shared_task
 def reconcile_task():
-    """Periodic ledger reconciliation — logs any invariant violations, never auto-mutates."""
+    """Periodic ledger reconciliation - logs any invariant violations, never auto-mutates."""
     violations = reconcile()
     if violations:
         logger.error("reconciliation found %d violation(s): %s", len(violations), violations)

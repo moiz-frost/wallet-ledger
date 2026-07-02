@@ -79,7 +79,7 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
     if existing is not None:
         return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
 
-    # Fast, advisory balance check — fail the API early. The worker re-checks authoritatively.
+    # Fast, advisory balance check - fail the API early. The worker re-checks authoritatively.
     balance = LedgerEntry.balance_for(sender.id)
     if balance < amount_minor:
         raise InsufficientFundsError(details={"shortfall_minor": amount_minor - balance})
@@ -103,9 +103,9 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
 
 
 def process_transfer(transfer_id):
-    """Worker path — idempotent: exactly-once posting via UNIQUE(reference, direction); failures
+    """Worker path - idempotent: exactly-once posting via UNIQUE(reference, direction); failures
     deduped by a compare-and-set on status."""
-    set_correlation_id(str(transfer_id))  # no HTTP request in the worker — key logs by transfer
+    set_correlation_id(str(transfer_id))  # no HTTP request in the worker - key logs by transfer
     transfer = Transfer.objects.get(id=transfer_id)
     if transfer.status in (Transfer.Status.COMPLETED, Transfer.Status.FAILED):
         return transfer  # already finalised → no-op
@@ -138,7 +138,7 @@ def process_transfer(transfer_id):
         if LedgerEntry.objects.filter(reference=str(transfer_id)).exists():
             logger.info("transfer already posted, ignoring duplicate delivery transfer_id=%s", transfer_id)
             return Transfer.objects.get(id=transfer_id)
-        raise  # a different integrity error — let it propagate so the task retries
+        raise  # a different integrity error - let it propagate so the task retries
     except DomainError as exc:
         # No ledger row was written (e.g. insufficient funds) → fail exactly once via compare-and-set.
         if _fail_transfer(transfer_id, exc.code):

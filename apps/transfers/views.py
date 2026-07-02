@@ -20,7 +20,7 @@ from apps.transfers.services import initiate_transfer
                          description="Client-generated key; makes retries safe (replays return 200)."),
     ],
     responses={
-        202: OpenApiResponse(description="Accepted — new transfer, processed asynchronously."),
+        202: OpenApiResponse(description="Accepted - new transfer, processed asynchronously."),
         200: OpenApiResponse(description="Replay of a prior request with the same Idempotency-Key."),
         422: OpenApiResponse(description="Validation error or domain rule violation."),
         429: OpenApiResponse(description="Rate limited."),

@@ -1,37 +1,37 @@
-# Design Document — Event-Driven Wallet & Ledger Platform
+# Design Document - Event-Driven Wallet & Ledger Platform
 
 A production-grade backend for a wallet & ledger system that processes transfers **asynchronously**
 with strict financial correctness, idempotency, auditability, and failure recovery.
 
 This document covers the architecture, data model and its rationale, the event flow, failure handling
 and recovery, the scaling strategy, security & compliance, and the key decisions and trade-offs behind
-the design. (`AGENTS.md` is the companion *implementation contract* — invariants, conventions, exact
-schema — for engineers/agents building it.)
+the design. (`AGENTS.md` is the companion *implementation contract* - invariants, conventions, exact
+schema - for engineers/agents building it.)
 
 ---
 
 ## 1. Overview
 
 The system models money with a **double-entry ledger**: every movement is a balanced set of immutable
-postings, and an account's balance is **derived** from those postings — never mutated in place. A
+postings, and an account's balance is **derived** from those postings - never mutated in place. A
 transfer is accepted synchronously (validated, persisted, returns a job id) and **processed
 asynchronously** by a worker that performs the debit and credit atomically.
 
 Reliability rests on three pillars:
 
-1. **A double-entry ledger as the source of truth** — balances are provable, money is conserved.
-2. **A transactional outbox + inbox** — events are never lost (at-least-once) and never applied twice
+1. **A double-entry ledger as the source of truth** - balances are provable, money is conserved.
+2. **A transactional outbox + inbox** - events are never lost (at-least-once) and never applied twice
    (at-most-once), giving exactly-once *effect* and a durable audit trail.
-3. **Atomic, lock-ordered posting** — debit and credit succeed or fail together; concurrent transfers
+3. **Atomic, lock-ordered posting** - debit and credit succeed or fail together; concurrent transfers
    on the same account are serialized to prevent double-spend.
 
 Stack: **Python · Django + DRF · Celery · Redis · PostgreSQL**. It is a **single-domain modular
-monolith** — simple to run and reason about, with clean module seams that could later be split into
+monolith** - simple to run and reason about, with clean module seams that could later be split into
 services.
 
 **Scope of this build:** the same-currency transfer pipeline (sync accept → async posting), the
 double-entry ledger, idempotency, reconciliation, rate limiting, and observability are implemented.
-Topup and reverse are *designed here* — they inform the schema and event model — but are **not built**
+Topup and reverse are *designed here* - they inform the schema and event model - but are **not built**
 in this iteration.
 
 ---
@@ -56,7 +56,7 @@ in this iteration.
      └──────────── sweeper + reconciliation (beat) ◀────────── inbox dedup + post
 ```
 
-Django apps (code modules in **one** schema — they may reference each other):
+Django apps (code modules in **one** schema - they may reference each other):
 
 | Module | Responsibility |
 |---|---|
@@ -72,7 +72,7 @@ Django apps (code modules in **one** schema — they may reference each other):
   standard envelope. Money endpoints persist intent + an outbox event in one DB transaction.
 - **Asynchronous processing path:** the relay turns committed outbox rows into Celery tasks; the worker
   consumes them idempotently and performs the money movement. **The worker and the API call the same
-  service functions** — one body of business logic, two entry points.
+  service functions** - one body of business logic, two entry points.
 
 ### Layering
 
@@ -87,32 +87,32 @@ and reusable by the worker.
 
 ### Schema (5 tables, one schema)
 
-- **`accounts`** — `id`, public `account_id` (**DB-unique**), `account_type` (`USER`/`SYSTEM`),
+- **`accounts`** - `id`, public `account_id` (**DB-unique**), `account_type` (`USER`/`SYSTEM`),
   `owner_id`, `currency`, `status` (`ACTIVE`/`FROZEN`/`CLOSED`).
-- **`ledger_entries`** — *immutable, append-only* postings: `id`, `transaction_id` (groups the legs of
+- **`ledger_entries`** - *immutable, append-only* postings: `id`, `transaction_id` (groups the legs of
   one movement), `reference` (the originating `transfer_id`), `kind`, `account_id`, `direction`
   (`DEBIT`/`CREDIT`), `amount_minor`, `balance_after`, `currency`, `created_at`. Append-only is enforced
   by service discipline (insert-only) and a restricted prod DB role (REVOKE UPDATE, DELETE), not by the
   (thin) model.
-- **`transfers`** — the saga/job record: `id` (UUIDv7 — doubles as the public id + ledger `reference`),
+- **`transfers`** - the saga/job record: `id` (UUIDv7 - doubles as the public id + ledger `reference`),
   `idempotency_key`, sender/receiver FKs, `amount_minor`, `currency`, `status`
   (`PENDING`/`PROCESSING`/`COMPLETED`/`FAILED`), `failure_reason`, `attempts`, `ledger_transaction_id`,
   `kind` (`TRANSFER`/`REVERSAL`), `reverses_transfer_id`, timestamps.
-- **`outbox_events`** — `id` (event id), `event_type`, `aggregate_id`, `payload`, `status`
+- **`outbox_events`** - `id` (event id), `event_type`, `aggregate_id`, `payload`, `status`
   (`PENDING → PUBLISHED`; `DEAD` after `OUTBOX_MAX_ATTEMPTS` failed publishes), `attempts`,
-  `available_at` (backoff), timestamps. **Append-only — also the durable audit log.**
-- **`inbox_events`** — `(event_id, consumer)` PK, `processed_at` — consumer dedup + ack record.
+  `available_at` (backoff), timestamps. **Append-only - also the durable audit log.**
+- **`inbox_events`** - `(event_id, consumer)` PK, `processed_at` - consumer dedup + ack record.
 
 **DB constraints are deliberately minimal** (for write throughput, simpler dumps, and shard-friendliness):
-the *only* DB constraints are the idempotency/dedup uniques — `UNIQUE(sender_account_id, idempotency_key)`
+the *only* DB constraints are the idempotency/dedup uniques - `UNIQUE(sender_account_id, idempotency_key)`
 (transfer idempotency), `UNIQUE(reverses_transfer_id)` (one reversal per transfer), and
-`UNIQUE(reference, direction)` on `ledger_entries` (ledger-level idempotency — makes a posting
+`UNIQUE(reference, direction)` on `ledger_entries` (ledger-level idempotency - makes a posting
 exactly-once so a redelivered worker job can't double-post). All three are concurrency primitives that
 can't be enforced safely in app code. FKs use `db_constraint=False`, and
 models stay thin (structure only). All other value/integrity rules are enforced in app code: row-local
 invariants (amount > 0, owner↔type) in pure validators (`apps/*/validators.py`) invoked by the service,
 and stateful rules (no-overdraft for USER under the row lock, unique `account_id`) in the service.
-Currency match is a synchronous pre-check in the request path before enqueue — the posting service
+Currency match is a synchronous pre-check in the request path before enqueue - the posting service
 assumes both accounts already share a currency and does not re-check it. The reconciliation job verifies
 the money invariants continuously regardless. See §8.
 
@@ -121,14 +121,14 @@ the money invariants continuously regardless. See §8.
 - **Double-entry, derived balance.** Every movement posts a balanced set of entries (`DEBIT sender` +
   `CREDIT receiver`); `balance = SUM(credits) − SUM(debits)`, surfaced as the latest entry's
   `balance_after`. Money is **provably conserved** (system-wide balances sum to zero) and any balance is
-  reconstructable from the entry stream — the integrity guarantee a mutable balance column can't give.
+  reconstructable from the entry stream - the integrity guarantee a mutable balance column can't give.
 - **`SYSTEM` accounts** (e.g. `external_clearing`) are the counterparties that keep money entering the
-  system (topups) balanced, so *every* operation is genuine double-entry — including funding.
-- **Integer minor units** (`amount_minor`, `balance_after`) — never floats; no rounding/precision bugs.
+  system (topups) balanced, so *every* operation is genuine double-entry - including funding.
+- **Integer minor units** (`amount_minor`, `balance_after`) - never floats; no rounding/precision bugs.
 - **The transfer is separate from the ledger.** `transfers` is the *operation/saga* (status, retries,
   idempotency); `ledger_entries` is the *accounting record*. A reversal is its **own** transfer row
   (`kind=REVERSAL`, linked by `reverses_transfer_id`) so the original is never mutated.
-- **The outbox doubles as the audit log** — `event_type` + `payload` + `created_at`, append-only,
+- **The outbox doubles as the audit log** - `event_type` + `payload` + `created_at`, append-only,
   reconstructing *what / when / why* without a second mechanism.
 
 ### Trade-offs (data model)
@@ -142,7 +142,7 @@ the money invariants continuously regardless. See §8.
 
 ## 4. Event Flow (transfer lifecycle)
 
-Events are first-class — they drive async processing **and** form the audit trail. The brief's four
+Events are first-class - they drive async processing **and** form the audit trail. The brief's four
 event names map directly onto the lifecycle.
 
 ```
@@ -150,7 +150,7 @@ POST /transfers
   └─ ONE txn: transfers(PENDING) + outbox(TransferRequested)        → 202 {transfer_id, status:PENDING}
 relay (beat)
   └─ publish TransferRequested → enqueue Celery task → outbox 'published'
-worker (consumes TransferRequested) — process_transfer()
+worker (consumes TransferRequested) - process_transfer()
   ├─ claim PENDING→PROCESSING (its own committed step; a status transition, not an event)
   └─ ONE txn: lock sender+receiver (ascending id), re-check balance,
               write DEBIT + CREDIT (exactly-once via UNIQUE(reference,direction)),
@@ -168,16 +168,16 @@ sweeper (beat)
 ```
 
 - **Fire-and-forget relay (as built):** the relay marks the `TransferRequested` row `PUBLISHED` once the
-  worker task is enqueued — there is **no** consumer-ack / `confirmed` status. Exactly-once *effect*
+  worker task is enqueued - there is **no** consumer-ack / `confirmed` status. Exactly-once *effect*
   comes from **ledger-level idempotency** (`UNIQUE(reference, direction)`): a redelivered job's insert is
   a no-op. The **inbox** (`(event_id, consumer)`, at-most-once) is scaffolding for *future* downstream
   consumers (notifications/reporting) and is **not** used by the transfer worker. (A full consumer-ack
-  lifecycle — `confirmed` status + re-publish-unconfirmed — is the natural next step, not built here.)
+  lifecycle - `confirmed` status + re-publish-unconfirmed - is the natural next step, not built here.)
 - **Status is owned by the transfer**; the worker sets it directly and emits `TransferCompleted`/
   `TransferFailed` in the **same transaction**, so state and event never diverge. `PROCESSING` is a
   status transition (observable on the transfer row), not a separate emitted event. The status API
   returns exactly the brief's four values.
-- **Reversal** *(designed, not built — see §1 scope)* would be a separate movement:
+- **Reversal** *(designed, not built - see §1 scope)* would be a separate movement:
   `POST /transfers/{id}/reverse` creates a new `transfers` row (`kind=REVERSAL`, `reverses_transfer_id`
   → the original) and posts a compensating ledger movement (legs swapped), emitting `TransferReversed`.
   The original transfer is untouched.
@@ -188,7 +188,7 @@ sweeper (beat)
 
 ## 5. Failure Handling & Recovery
 
-The money movement is **one atomic local transaction**, so most failures need no compensation — they
+The money movement is **one atomic local transaction**, so most failures need no compensation - they
 roll back cleanly. Recovery is by *re-delivery* (safe because consumers are idempotent), not by undoing
 half-done work.
 
@@ -207,15 +207,15 @@ half-done work.
 - **Sweeper** (`sweep_stuck_transfers`, Celery beat) operates on the **`transfers`** table: re-enqueues
   transfers stuck `PENDING`/`PROCESSING` with `ledger_transaction_id IS NULL` past a threshold
   (worker-crash / lost-task backstop). Convergence is automatic because `process_transfer` is idempotent
-  (ledger `UNIQUE(reference, direction)`). (A separate outbox dead-letter — next bullet — caps events
+  (ledger `UNIQUE(reference, direction)`). (A separate outbox dead-letter - next bullet - caps events
   the relay can't publish.)
 - **Dead-letter (implemented):** the relay caps retries at `OUTBOX_MAX_ATTEMPTS` (default 10) → marks
   the event `DEAD`, logs an alert, and stops retrying; `manage.py replay_dead_events` (or the admin
   "replay" action) returns them to `PENDING`. Separately, the worker task retries an unexpected error up
   to 5× with backoff, then dead-letters the transfer to `FAILED(processing_error)` so a poison message
-  can't loop forever. A financial event always ends `COMPLETED`/`FAILED` or `DEAD` — never silently
+  can't loop forever. A financial event always ends `COMPLETED`/`FAILED` or `DEAD` - never silently
   dropped. (Insufficient funds is a *business success* that emits `TransferFailed`, not a dead-letter.)
-- **Reconciliation** (Celery beat, distinct from the sweeper — it verifies *integrity*, not delivery):
+- **Reconciliation** (Celery beat, distinct from the sweeper - it verifies *integrity*, not delivery):
   asserts every account `balance == SUM(credits) − SUM(debits)`, per-`transaction_id` zero-sum, and
   **system-wide `SUM(credits) == SUM(debits)` per currency** (no money created/destroyed). On any
   mismatch it **logs an error** (the hook for a metric/alert) and returns the violations; it **never
@@ -223,7 +223,7 @@ half-done work.
 
 **Correctness guarantees:** no partial updates (atomic txn); no double-spend (lock + re-check at
 posting); no lost or double-applied transfer (outbox + ledger `UNIQUE(reference,direction)`); no negative USER balance (in-lock service
-check + reconciliation); deadlock-free under concurrent `A→B`/`B→A` — both rows are locked by separate
+check + reconciliation); deadlock-free under concurrent `A→B`/`B→A` - both rows are locked by separate
 `select_for_update().get()` calls in Python `sorted(id)` order, so every poster acquires locks in the
 same order (a single ordered `FOR UPDATE` query would not guarantee this in Postgres).
 
@@ -239,37 +239,37 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
   order: read replicas for balance/history reads; keep transactions short; split the hot SYSTEM
   clearing account into sub-accounts; partition the append-only tables by time/account and archive cold
   data; ultimately **shard by account** (the event-driven, no-cross-account-join design makes this
-  feasible — cross-shard transfers become a saga).
-- **Idempotency + outbox are what make horizontal scale safe** — more workers = more duplicate
+  feasible - cross-shard transfers become a saga).
+- **Idempotency + outbox are what make horizontal scale safe** - more workers = more duplicate
   delivery, which the inbox dedups; the outbox guarantees nothing is lost as fan-out grows.
-- **Trade-off:** we choose **strong consistency** (single primary + locks) over write throughput — the
+- **Trade-off:** we choose **strong consistency** (single primary + locks) over write throughput - the
   correct trade for money. Sharding/eventual-consistency is introduced only when scale demands it.
 
 ### Async delivery & operability (Celery + Redis)
 
 - **Pipeline:** the **relay** (`relay_outbox`, a Celery-beat task every 5s) publishes `PENDING` outbox
-  rows — enqueuing `process_transfer_task` on the dedicated **`transfers`** queue and marking rows
+  rows - enqueuing `process_transfer_task` on the dedicated **`transfers`** queue and marking rows
   `PUBLISHED`; the **worker** processes them; a **sweeper** (`sweep_stuck_transfers`, every 60s)
   re-enqueues transfers stuck `PENDING`/`PROCESSING` with nothing posted (worker-crash / lost-task
   backstop, idempotent to re-run). Both beat tasks run on the `default` queue (`worker-default`) so they
   never block the `transfers` hot-path (`worker-transfers`), which scales independently.
 - **Delivery semantics:** `acks_late=True` gives **at-least-once** execution (crash mid-task →
-  redelivery) — which is exactly why every task is idempotent. **Redis has no native ack/redelivery**;
+  redelivery) - which is exactly why every task is idempotent. **Redis has no native ack/redelivery**;
   Celery, via **Kombu** (its transport layer), emulates it with an "unacked" sorted-set + a
   **`visibility_timeout`** (3600s): a message unacked past the timeout is restored to the queue. The
   timeout must exceed the longest task runtime, or a still-running task is redelivered.
 - **No result backend** (`task_ignore_result`): the **DB is the source of truth**. A transfer's
   observable state is its row (`status`/`failure_reason`/`ledger_transaction_id`) + the outbox audit
-  log — not a Celery task result. Operational visibility comes from **structured logs with a correlation
+  log - not a Celery task result. Operational visibility comes from **structured logs with a correlation
   id** (`X-Request-ID`, bound to the `transfer_id` in the worker so one transfer is traceable across API
-  and worker — *implemented*) and **Flower** for live worker/queue health (*running on `:5555`*); domain
+  and worker - *implemented*) and **Flower** for live worker/queue health (*running on `:5555`*); domain
   **metrics** (transfers-by-status, latency, queue depth) are *planned*. None need a result backend.
 - **Inbox is scaffolding, not yet consumed:** `inbox_events` (composite `(event_id, consumer)` PK)
   exists so future **downstream consumers** (notifications, reporting) can dedup redelivered events; no
   consumer is wired today, so the table is unused at runtime. The transfer worker's own idempotency is
   ledger-level idempotency (`UNIQUE(reference, direction)`), not the inbox.
 - **Real-time updates (future UI):** clients currently **poll** `GET /transfers/{id}`. For a UI, add
-  **Server-Sent Events (SSE)** — a stream endpoint pushing `PENDING→COMPLETED/FAILED` transitions as they
+  **Server-Sent Events (SSE)** - a stream endpoint pushing `PENDING→COMPLETED/FAILED` transitions as they
   occur (fed from the outbox events / a Redis pub-sub channel), so the client updates without polling.
 
 ---
@@ -280,7 +280,7 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
 - **Auth:** token auth on every endpoint (the brief's "simple API key/token").
 - **Authorization (enforced in the views):** a caller may only transfer **from accounts they own**
   (`owner_id` → 403), may only read the balance/ledger of their **own** accounts, and may only view a
-  transfer they are **party to** — prevents IDOR; the sender is never trusted from the client.
+  transfer they are **party to** - prevents IDOR; the sender is never trusted from the client.
 - **Input validation:** DRF serializers at the boundary reject unknown/invalid fields before any
   business logic; `amount_minor > 0`; same-currency only (`request == sender == receiver` currency);
   the `Idempotency-Key` header is required on `POST /transfers`. Validation failures return a
@@ -290,22 +290,22 @@ same order (a single ordered `FOR UPDATE` query would not guarantee this in Post
   env-tunable) on `POST /transfers`, keyed on the authenticated user → `429 rate_limited` with a
   `Retry-After` header. (Key on the verified token/user, never an unverified client claim.)
 
-**Idempotency strategy** — the same "unique key + insert-or-replay" idea applied at every boundary:
+**Idempotency strategy** - the same "unique key + insert-or-replay" idea applied at every boundary:
 1. *Client → API:* the client-supplied `Idempotency-Key` (header) + `UNIQUE(sender, idempotency_key)`;
    a duplicate **replays** the original transfer (no double-create).
-2. *Queue → worker:* `UNIQUE(reference, direction)` on `ledger_entries` — a redelivered job's insert
+2. *Queue → worker:* `UNIQUE(reference, direction)` on `ledger_entries` - a redelivered job's insert
    raises `IntegrityError` → no-op, so a posting is exactly-once (no transfer-row lock needed). The
    failure path (no ledger row) is deduped by a compare-and-set on the transfer status.
-3. *Bus → downstream consumer:* `inbox_events` composite PK `(event_id, consumer)` — re-delivery is a
+3. *Bus → downstream consumer:* `inbox_events` composite PK `(event_id, consumer)` - re-delivery is a
    no-op. **Scaffolding for future consumers** (see §6); not used by the transfer worker itself.
-4. *Reverse:* `UNIQUE(reverses_transfer_id)` — at most one reversal per transfer.
+4. *Reverse:* `UNIQUE(reverses_transfer_id)` - at most one reversal per transfer.
 
-**Audit design** — the immutable `ledger_entries` (the financial record: what/when, debit/credit,
+**Audit design** - the immutable `ledger_entries` (the financial record: what/when, debit/credit,
 counterparty) plus the append-only `outbox_events` (the process record: every state-change event with
 its payload and timestamp) together reconstruct **what happened, when, and why**, end to end. Manual
-admin actions (topup/reverse, designed) would be captured as events with the acting principal — an `actor` field on the audit event is designed, not yet added.
+admin actions (topup/reverse, designed) would be captured as events with the acting principal - an `actor` field on the audit event is designed, not yet added.
 
-**Data protection & compliance** — money in integer minor units; minimize PII in event payloads;
+**Data protection & compliance** - money in integer minor units; minimize PII in event payloads;
 secrets/tokens never logged; the ledger/outbox are the system of record and are archived (never
 deleted) per the partitioning plan; admin money operations are privileged and a real deployment adds a
 maker-checker (second approver) above a threshold.
@@ -319,26 +319,26 @@ system's reasoning.
 
 | Decision | Chosen | Over | Why / trade-off |
 |---|---|---|---|
-| **Deployment** | Single-domain modular monolith | 2-context microservice / separate services | Simplicity; **no distributed transaction** for the atomic debit+credit. Lose independent deploy/scale — the event bus is kept as the future extraction seam. |
-| **Async queue** | Celery + Redis | RabbitMQ / DB-backed `SKIP LOCKED` | Ops simplicity; Redis is reused for cache/throttle. Redis's weaker delivery guarantees are **mitigated by DB-as-source-of-truth + reconciliation** — the broker is delivery, not truth. |
+| **Deployment** | Single-domain modular monolith | 2-context microservice / separate services | Simplicity; **no distributed transaction** for the atomic debit+credit. Lose independent deploy/scale - the event bus is kept as the future extraction seam. |
+| **Async queue** | Celery + Redis | RabbitMQ / DB-backed `SKIP LOCKED` | Ops simplicity; Redis is reused for cache/throttle. Redis's weaker delivery guarantees are **mitigated by DB-as-source-of-truth + reconciliation** - the broker is delivery, not truth. |
 | **Event delivery** | Transactional outbox + inbox | Direct enqueue / Django signals | No lost or rolled-back events, a durable audit log, and idempotent consumers. Cost: more moving parts (relay, sweeper, ack). |
 | **Balance** | Derived (`balance_after` on entries) | Mutable cached `account_balances` | Append-only, no drift, free point-in-time history. Cost: current balance is an indexed latest-entry lookup, not an O(1) column read. |
-| **Ledger shape** | Flat `ledger_entries` | Journal header + legs tables | Simpler — movements are always 2 legs in scope. Cost: movement metadata repeats across legs. |
-| **Holds** | None — single-phase atomic posting | Hold/escrow (reserve → capture) | Simpler; correctness is guaranteed by the in-lock check at posting. Cost: a transfer can be accepted (`202`) then `FAILED` if funds vanish before processing. |
+| **Ledger shape** | Flat `ledger_entries` | Journal header + legs tables | Simpler - movements are always 2 legs in scope. Cost: movement metadata repeats across legs. |
+| **Holds** | None - single-phase atomic posting | Hold/escrow (reserve → capture) | Simpler; correctness is guaranteed by the in-lock check at posting. Cost: a transfer can be accepted (`202`) then `FAILED` if funds vanish before processing. |
 | **Idempotency** | Client key + `UNIQUE` constraint; duplicate → **replay** | Generic idempotency table; `409`-on-different-body | Minimal and satisfies the brief. Cost: a key reused for a *different* op silently replays the original (clients use a fresh key per transfer). |
 | **Topup / reverse** | Synchronous admin ops | Async like transfers | Only the **core transfer** must be async (brief). Admin ops are immediate and reuse the same posting service. |
 | **Reversal** | Separate `transfers` row (`kind=REVERSAL`) | Annotating the original (`reversed_at` fields) | Original stays **immutable**; reversal is first-class + independently idempotent. Cost: lineage is a 2-step query. |
-| **Concurrency** | Pessimistic `SELECT FOR UPDATE` — separate per-row `select_for_update().get()` in Python `sorted(id)` order (NOT a single `ORDER BY … FOR UPDATE` query) | Optimistic / advisory / distributed locks | Deadlock-safe because every poster locks in the same id order; a single ordered query would not guarantee this (Postgres takes row locks during the scan, before any sort). Cost: serializes a hot account — the single-primary write ceiling. |
-| **No-overdraft** | In-lock service check for **USER** debits + reconciliation | DB `CHECK` | Enforced in the posting service under the row lock (concurrency-safe), then verified by reconciliation. USER accounts cannot go negative; **SYSTEM** (bookkeeping) accounts are deliberately allowed to, as the double-entry counterweight — see the DB-constraints row below. |
-| **DB constraints** | Minimal — validate in the app (thin models; row-local invariants in pure validators, stateful rules in the service); keep only the idempotency/dedup uniques | Full DB constraints (CHECK, FK, all uniques) | Write throughput, simpler dumps, shard-friendliness. Trade-off: value checks, referential integrity, and no-overdraft now rely on app code + reconciliation. The lone exceptions are the idempotency uniques — concurrency primitives app code can't safely replace. |
-| **Consistency** | Strong (single primary + locks) | Eventual / sharded up front | Correctness over throughput — the right trade for money; shard only when scale demands it. |
+| **Concurrency** | Pessimistic `SELECT FOR UPDATE` - separate per-row `select_for_update().get()` in Python `sorted(id)` order (NOT a single `ORDER BY … FOR UPDATE` query) | Optimistic / advisory / distributed locks | Deadlock-safe because every poster locks in the same id order; a single ordered query would not guarantee this (Postgres takes row locks during the scan, before any sort). Cost: serializes a hot account - the single-primary write ceiling. |
+| **No-overdraft** | In-lock service check for **USER** debits + reconciliation | DB `CHECK` | Enforced in the posting service under the row lock (concurrency-safe), then verified by reconciliation. USER accounts cannot go negative; **SYSTEM** (bookkeeping) accounts are deliberately allowed to, as the double-entry counterweight - see the DB-constraints row below. |
+| **DB constraints** | Minimal - validate in the app (thin models; row-local invariants in pure validators, stateful rules in the service); keep only the idempotency/dedup uniques | Full DB constraints (CHECK, FK, all uniques) | Write throughput, simpler dumps, shard-friendliness. Trade-off: value checks, referential integrity, and no-overdraft now rely on app code + reconciliation. The lone exceptions are the idempotency uniques - concurrency primitives app code can't safely replace. |
+| **Consistency** | Strong (single primary + locks) | Eventual / sharded up front | Correctness over throughput - the right trade for money; shard only when scale demands it. |
 
 ---
 
-## Appendix — What I'd improve with more time
+## Appendix - What I'd improve with more time
 
 - A real observability stack (metrics dashboards + alerts on `ledger.discrepancy`, DLQ depth, transfer
-  success rate) — designed, deferred in scope.
+  success rate) - designed, deferred in scope.
 - Maker-checker approval flow for admin topup/reverse above a threshold.
 - A generic idempotency-key store (cached responses) if more money endpoints are added.
 - Withdrawals / external settlement (would reintroduce holds + external reconciliation).

@@ -1,13 +1,13 @@
 # AI Usage
 
 This project was built with AI assistance. This document is an honest account of which tools I used,
-where they helped, the prompts I gave, and — importantly — what I verified or changed myself. I treated
+where they helped, the prompts I gave, and - importantly - what I verified or changed myself. I treated
 the AI as a fast pair-programmer working under my direction, not as an authority: every change was
 reviewed and verified before it was committed.
 
 ## Tools
 
-- **Claude (Anthropic), via Claude Code** — an agentic CLI running the Opus model. Used for
+- **Claude (Anthropic), via Claude Code** - an agentic CLI running the Opus model. Used for
   implementation, refactoring, test writing, documentation, and (via multi-agent review runs) adversarial
   code review.
 
@@ -19,8 +19,8 @@ Two rules I enforced throughout, because they materially changed the output qual
    written, and I approved or redirected it. (I repeatedly told it: *"give me thought process before
    committing to writing code… stop making changes without verifying with me first."*)
 2. **Verify in Docker before every commit.** Nothing was committed until it passed, in the running
-   stack: `makemigrations --check` (no drift), the full `pytest` suite, and — for anything on the money
-   path — a live end-to-end run (real transfer → ledger legs → events → status).
+   stack: `makemigrations --check` (no drift), the full `pytest` suite, and - for anything on the money
+   path - a live end-to-end run (real transfer → ledger legs → events → status).
 
 ## Where AI helped
 
@@ -53,7 +53,7 @@ The collaboration was iterative and correction-heavy. A representative selection
   accurate info in regards to the architecture including lock ordering."*
 - *"show me step by step where every piece of code touches from when the user initiates a transaction
   till execution, outbox and inbox … what celery is and how it works with redis."* (I made it explain
-  the design until I was satisfied it — and I — understood it)
+  the design until I was satisfied it - and I - understood it)
 - *"i need an api interface to play around with the application and test it out."*
 - *"we forgot dead letter queue."*
 
@@ -74,7 +74,7 @@ The AI's first attempts were often not what I wanted. Things I caught and had it
   outbox and poison-task paths built.
 - **Security hardening from review.** An adversarial review pass I ran flagged that the dev server and
   Flower were published on `0.0.0.0` (LAN-reachable on a DEBUG stack) and that a dev endpoint's
-  decorator order returned 405 instead of 404 in prod — both fixed.
+  decorator order returned 405 instead of 404 in prod - both fixed.
 - **Every commit** was gated on a green `pytest` run and (for money-path changes) a live Docker run; I
   did not accept "it should work."
 

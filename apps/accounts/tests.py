@@ -47,7 +47,7 @@ def test_valid_owner_type_pairings_pass():
 
 
 # Note: unique account_id and currency match are enforced in the accounts/transfer services
-# (uniqueness can't be model-safe under concurrency; currency match is cross-model) — see DESIGN.md §8.
+# (uniqueness can't be model-safe under concurrency; currency match is cross-model) - see DESIGN.md §8.
 
 
 # --- API: balance + ledger -----------------------------------------------------

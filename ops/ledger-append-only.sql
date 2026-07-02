@@ -20,6 +20,6 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO wallet_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO wallet_app;
 
--- Exception: ledger_entries is append-only — read + insert only, never update/delete/truncate.
+-- Exception: ledger_entries is append-only - read + insert only, never update/delete/truncate.
 REVOKE UPDATE, DELETE, TRUNCATE ON ledger_entries FROM wallet_app;
 GRANT SELECT, INSERT ON ledger_entries TO wallet_app;

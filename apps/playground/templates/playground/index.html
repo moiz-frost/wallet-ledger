@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wallet &amp; Ledger — Playground</title>
+<title>Wallet &amp; Ledger - Playground</title>
 <style>
   :root { --bg:#0f1420; --panel:#151c2c; --line:#26304a; --fg:#dce3f0; --mut:#8a97b2;
           --acc:#4c8dff; --ok:#2ec27e; --err:#ff5c68; --warn:#e0a53b; }
@@ -52,7 +52,7 @@
 </head>
 <body>
 <header>
-  <h1>Wallet &amp; Ledger — Playground</h1>
+  <h1>Wallet &amp; Ledger - Playground</h1>
   <p>Drive the real API and watch each transfer land in the ledger, emit events, and move through the async pipeline. Each scenario provisions its own funded demo user.</p>
   <div class="links">
     <a href="/api/v1/docs/" target="_blank">Swagger (raw API) ↗</a>
@@ -125,7 +125,7 @@ function renderPicture(detail){
   if(t.failure_reason) h+=' · reason: <b>'+esc(t.failure_reason)+'</b>';
   h+='</div>';
   h+='<div class="sub">Ledger legs (double-entry)</div>';
-  if(!detail.ledger.length){ h+='<div class="empty">— none posted —</div>'; }
+  if(!detail.ledger.length){ h+='<div class="empty">- none posted -</div>'; }
   else{
     h+='<table><tr><th>direction</th><th>account</th><th>amount</th><th>balance_after</th><th>transaction_id</th></tr>';
     for(const e of detail.ledger){
@@ -134,7 +134,7 @@ function renderPicture(detail){
     h+='</table>';
   }
   h+='<div class="sub">Events (outbox audit trail)</div>';
-  if(!detail.events.length){ h+='<div class="empty">— none —</div>'; }
+  if(!detail.events.length){ h+='<div class="empty">- none -</div>'; }
   else{ h+='<ul class="events">'; for(const ev of detail.events){ h+='<li>'+esc(ev.event_type)+' '+badge(ev.status)+' <span class="ts">'+esc(ev.created_at)+'</span></li>'; } h+='</ul>'; }
   h+='</div>';
   line(h);
@@ -158,10 +158,10 @@ const SCENARIOS = {
     step('Bootstrap with a tiny balance (fund 100)');
     const {json:b}=await boot(100);
     note('sender balance '+b.sender.balance_minor);
-    step('POST transfer amount 5000 (> balance) — expect a synchronous 422 pre-check reject');
+    step('POST transfer amount 5000 (> balance) - expect a synchronous 422 pre-check reject');
     const r=await postTransfer(b.token,b.sender.account_id,b.receiver.account_id,5000,'k-'+rnd());
     note('→ HTTP '+r.status+'  '+JSON.stringify(r.json));
-    if(r.status===422){ line('<div class="card2 ok">Rejected synchronously: <b>'+esc(r.json.error.code)+'</b> — the fast balance pre-check fails it before enqueue, so no transfer row is created.</div>'); }
+    if(r.status===422){ line('<div class="card2 ok">Rejected synchronously: <b>'+esc(r.json.error.code)+'</b> - the fast balance pre-check fails it before enqueue, so no transfer row is created.</div>'); }
     else { errline('expected 422'); }
   },
   async idempotency(){
@@ -175,14 +175,14 @@ const SCENARIOS = {
     const r2=await postTransfer(b.token,b.sender.account_id,b.receiver.account_id,25000,key);
     note('→ HTTP '+r2.status+' (replay)  transfer_id '+r2.json.data.transfer_id);
     const same = r1.json.data.transfer_id===r2.json.data.transfer_id;
-    line('<div class="card2 '+(same?'ok':'err')+'">First '+r1.status+', replay '+r2.status+', same transfer_id: <b>'+same+'</b> — one transfer, not two.</div>');
+    line('<div class="card2 '+(same?'ok':'err')+'">First '+r1.status+', replay '+r2.status+', same transfer_id: <b>'+same+'</b> - one transfer, not two.</div>');
     await relay();
     renderPicture(await pollTransfer(r1.json.data.transfer_id));
   },
   async concurrency(){
     step('Bootstrap funded for exactly ONE transfer (fund 100)');
     const {json:b}=await boot(100);
-    step('Fire 5 parallel transfers of 100 (distinct keys) — only one can win');
+    step('Fire 5 parallel transfers of 100 (distinct keys) - only one can win');
     const posts=[]; for(let i=0;i<5;i++){ posts.push(postTransfer(b.token,b.sender.account_id,b.receiver.account_id,100,'c'+i+'-'+rnd())); }
     const results=await Promise.all(posts);
     const ids=results.filter(r=>r.json&&r.json.data).map(r=>r.json.data.transfer_id);
@@ -191,7 +191,7 @@ const SCENARIOS = {
     await relay(); await sleep(1500); await relay();
     let completed=0, failed=0, winner=null;
     for(const id of ids){ const d=await pollTransfer(id); if(d.transfer.status==='COMPLETED'){completed++; winner=d;} else if(d.transfer.status==='FAILED'){failed++;} }
-    line('<div class="card2 '+(completed===1?'ok':'err')+'">Result: <b>'+completed+' COMPLETED, '+failed+' FAILED</b> — no double-spend (funds for one).</div>');
+    line('<div class="card2 '+(completed===1?'ok':'err')+'">Result: <b>'+completed+' COMPLETED, '+failed+' FAILED</b> - no double-spend (funds for one).</div>');
     if(winner){ note('the winning transfer:'); renderPicture(winner); }
   },
   async rateLimit(){
@@ -219,7 +219,7 @@ const SCENARIOS = {
   async reconcile(){
     step('Run ledger reconciliation over the whole database');
     const {json:r}=await reconcileEp();
-    if(r.ok){ line('<div class="card2 ok">Reconciliation OK — all invariants hold: per-account balance walk, per-transaction zero-sum, system-wide credits == debits, no negative USER balance.</div>'); }
+    if(r.ok){ line('<div class="card2 ok">Reconciliation OK - all invariants hold: per-account balance walk, per-transaction zero-sum, system-wide credits == debits, no negative USER balance.</div>'); }
     else { line('<div class="card2 err">Violations:<br>'+r.violations.map(esc).join('<br>')+'</div>'); }
   },
 };

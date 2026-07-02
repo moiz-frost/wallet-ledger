@@ -3,14 +3,14 @@
 An event-driven wallet backend: **asynchronous, idempotent account-to-account transfers** on an
 immutable **double-entry ledger**. Django + DRF + Celery + Redis + Postgres.
 
-Correctness and auditability over cleverness — this is a money system. The full architecture,
+Correctness and auditability over cleverness - this is a money system. The full architecture,
 data-model rationale, event flow, failure handling, scaling, and security live in
 **[DESIGN.md](DESIGN.md)**; `AGENTS.md` is the implementation contract (invariants + exact schema).
 This README is the practical entry point.
 
 ## Setup
 
-Prerequisites: **Docker + Docker Compose**. Nothing else — Python, Postgres, and Redis all run in
+Prerequisites: **Docker + Docker Compose**. Nothing else - Python, Postgres, and Redis all run in
 containers.
 
 ```bash
@@ -24,9 +24,9 @@ That's the whole stack. `web` runs migrations on start, so there's no separate m
 | `web` | 8000 | Django/DRF API (dev server) |
 | `db` | 5432 (loopback) | PostgreSQL |
 | `redis` | 6379 (loopback) | Celery broker + rate-limit cache |
-| `worker-transfers` | — | Celery worker, `transfers` queue (money hot-path) |
-| `worker-default` | — | Celery worker, `default` queue (relay / sweeper / reconcile) |
-| `beat` | — | Celery scheduler |
+| `worker-transfers` | - | Celery worker, `transfers` queue (money hot-path) |
+| `worker-default` | - | Celery worker, `default` queue (relay / sweeper / reconcile) |
+| `beat` | - | Celery scheduler |
 | `flower` | 5555 (loopback) | Celery monitoring UI |
 
 Configuration is environment-driven (see `docker-compose.yml` / `config/settings.py`): `DATABASE_URL`,
@@ -41,7 +41,7 @@ docker compose exec web python manage.py drf_create_token <username>
 
 ## Running the API
 
-The API is the `web` service — already up after `docker compose up`, serving
+The API is the `web` service - already up after `docker compose up`, serving
 http://localhost:8000/api/v1/. To run it standalone (Postgres + Redis reachable, env set):
 
 ```bash
@@ -56,9 +56,9 @@ Transfers are processed **asynchronously**, so the API is only useful with the w
 `docker compose up` starts all three; to run them yourself (project root, Postgres + Redis reachable):
 
 ```bash
-celery -A config worker -Q transfers -l info   # money hot-path — processes transfers
-celery -A config worker -Q default   -l info   # maintenance — outbox relay, sweeper, reconciliation
-celery -A config beat -l info                  # scheduler — relay (5s), sweeper (60s), reconcile (300s)
+celery -A config worker -Q transfers -l info   # money hot-path - processes transfers
+celery -A config worker -Q default   -l info   # maintenance - outbox relay, sweeper, reconciliation
+celery -A config beat -l info                  # scheduler - relay (5s), sweeper (60s), reconcile (300s)
 ```
 
 - The **`transfers`** queue is dedicated to money movement so it's never blocked behind maintenance
@@ -69,7 +69,7 @@ celery -A config beat -l info                  # scheduler — relay (5s), sweep
 ## API documentation
 
 Interactive: **Swagger UI at http://localhost:8000/api/v1/docs/** (OpenAPI schema at
-`/api/v1/schema/`). All paths are under `/api/v1/`; every response uses a standard envelope —
+`/api/v1/schema/`). All paths are under `/api/v1/`; every response uses a standard envelope -
 `{"data": …}` on success, `{"error": {"code","message"}}` on failure.
 
 | Method | Path | Purpose | Auth | Returns |
@@ -93,24 +93,24 @@ Error codes → HTTP: `bad_request` 400 · `validation_error` / `rule_violation`
 
 ## Assumptions
 
-1. **Same-currency only** (no FX) — currency is validated synchronously before enqueue.
+1. **Same-currency only** (no FX) - currency is validated synchronously before enqueue.
 2. **Accounts are created via `POST /accounts`** (owned by the caller) or admin/seed; there is no
    separate user-registration flow in scope. Wallets are funded from a SYSTEM clearing account.
-3. **Auth is a simple token** (per the brief) — no registration, refresh, or RBAC; one token = one user.
+3. **Auth is a simple token** (per the brief) - no registration, refresh, or RBAC; one token = one user.
 4. **Money is integer minor units** (fils/cents); the client sends `amount_minor`. No float/decimal money.
-5. **Single Postgres primary, single region** — strong consistency over throughput; read replicas /
+5. **Single Postgres primary, single region** - strong consistency over throughput; read replicas /
    sharding are designed-for ([DESIGN.md](DESIGN.md) §6), not deployed.
 6. **Only the core transfer is asynchronous.** Topup and reverse are *designed* as synchronous admin
    operations but are **not implemented** in this build.
 7. **Redis is trusted "enough" as a broker**, backstopped by DB-as-source-of-truth + a reconciliation
-   job — the broker delivers work, the DB holds truth.
+   job - the broker delivers work, the DB holds truth.
 8. **The local stack runs with `DEBUG=True`.** Production hardening (real `SECRET_KEY`, SSL/HSTS, the
    restricted append-only DB role, tight `ALLOWED_HOSTS`) is gated on `DEBUG=False` and documented, not
    the default local posture.
 
 ## Trade-offs
 
-The full decision log — 13 decisions, each with its rejected alternative — is in
+The full decision log - 13 decisions, each with its rejected alternative - is in
 **[DESIGN.md §8](DESIGN.md)**. The load-bearing ones:
 
 | Decision | Chosen | Over | Why / cost |
@@ -120,7 +120,7 @@ The full decision log — 13 decisions, each with its rejected alternative — i
 | Event delivery | Transactional outbox + inbox | Direct enqueue | No lost/rolled-back events + a durable audit log; cost is more moving parts (relay/sweeper/ack). |
 | Idempotency | Client key + `UNIQUE`; duplicate → replay | Idempotency table / `409` | Minimal; a key reused for a *different* op replays the original. |
 | Concurrency | Pessimistic per-row lock, ascending-id order | Optimistic / advisory locks | Deadlock-safe; serializes a hot account (the write ceiling). |
-| DB constraints | Minimal — validate in app, keep only idempotency uniques | Full DB constraints | Throughput + shard-friendly; relies on app code + reconciliation. |
+| DB constraints | Minimal - validate in app, keep only idempotency uniques | Full DB constraints | Throughput + shard-friendly; relies on app code + reconciliation. |
 | Consistency | Strong (single primary + locks) | Eventual / sharded up front | Correct for money; shard only when scale genuinely demands it. |
 
 ---
@@ -131,12 +131,12 @@ Four ways to poke at a running stack and see what happens end to end:
 
 | URL | What |
 |---|---|
-| http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) — one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger legs + emitted events + job status. |
-| http://localhost:8000/admin/ | **Django admin** — browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser — see below. |
-| http://localhost:5555 | **Flower** — Celery tasks, queues, and worker liveness. |
-| http://localhost:8000/api/v1/docs/ | **Swagger UI** — drive the raw API with your own token. |
+| http://localhost:8000/playground/ | **Interactive tester** (DEBUG-only) - one-click scenarios (happy, insufficient funds, idempotency replay, concurrency/no-double-spend, rate limit, sweeper recovery, reconciliation). Each provisions its own funded demo user and renders the transfer + its ledger legs + emitted events + job status. |
+| http://localhost:8000/admin/ | **Django admin** - browse accounts, transfers, ledger entries, outbox events. A transfer's detail page drills into its ledger legs and events. Needs a superuser - see below. |
+| http://localhost:5555 | **Flower** - Celery tasks, queues, and worker liveness. |
+| http://localhost:8000/api/v1/docs/ | **Swagger UI** - drive the raw API with your own token. |
 
-The playground and its dev endpoints 404 when `DEBUG=False` — they never exist in a production build.
+The playground and its dev endpoints 404 when `DEBUG=False` - they never exist in a production build.
 All host ports (web, Flower) bind to `127.0.0.1` only, so a DEBUG stack is never exposed to the LAN.
 
 ### Admin login
@@ -157,7 +157,7 @@ docker compose exec -T web python manage.py shell -c "from django.contrib.auth i
 
 You don't hand-create accounts for the playground. Each scenario calls `POST /playground/api/bootstrap`,
 which provisions a fresh user (`demo_<random>`), a DRF token, a SYSTEM clearing account, and a funded
-sender/receiver pair — see `_provision()` in [apps/playground/views.py](apps/playground/views.py). Demo
+sender/receiver pair - see `_provision()` in [apps/playground/views.py](apps/playground/views.py). Demo
 users are regular users, so they drive the API but **cannot** log into `/admin/` (which needs staff).
 
 ## Running the tests
@@ -167,7 +167,7 @@ docker compose exec web pytest -q
 ```
 
 Concurrency tests use a real DB (`transactional_db`) so `select_for_update` actually engages. The
-headline test — N threads racing one account funded for a single transfer → exactly one `COMPLETED` —
+headline test - N threads racing one account funded for a single transfer → exactly one `COMPLETED` -
 is the strongest single proof of correctness.
 
 ## Operational commands

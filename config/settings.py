@@ -1,4 +1,4 @@
-"""Django settings — single env-driven module (12-factor), no dev/prod/test split."""
+"""Django settings - single env-driven module (12-factor), no dev/prod/test split."""
 
 from pathlib import Path
 
@@ -196,7 +196,7 @@ LOGGING = {
 
 # --- Celery / Redis (async money processing; the DB is the source of truth) ----
 CELERY_BROKER_URL = env("REDIS_URL", default="redis://localhost:6379/0")
-CELERY_TASK_IGNORE_RESULT = True           # no result backend — all state lives in the DB
+CELERY_TASK_IGNORE_RESULT = True           # no result backend - all state lives in the DB
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False    # keep Django LOGGING (structured + correlation id) in the worker
 CELERY_WORKER_SEND_TASK_EVENTS = True       # emit task events so Flower can observe the pipeline live
 CELERY_TASK_SEND_SENT_EVENT = True

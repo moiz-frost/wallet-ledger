@@ -33,7 +33,7 @@ class OutboxEvent(models.Model):
 
 
 class InboxEvent(models.Model):
-    """Consumer dedup/ack — composite PK (event_id, consumer). Scaffolding; no consumer wired yet."""
+    """Consumer dedup/ack - composite PK (event_id, consumer). Scaffolding; no consumer wired yet."""
 
     pk = models.CompositePrimaryKey("event_id", "consumer")
     event_id = models.UUIDField()

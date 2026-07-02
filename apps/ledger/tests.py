@@ -121,7 +121,7 @@ def test_debit_over_balance_by_one_raises_with_shortfall():
 
 @pytest.mark.django_db
 def test_insufficient_funds_raises_before_any_write():
-    # The guard fires before either leg is written — this checks the pre-write guard, not rollback.
+    # The guard fires before either leg is written - this checks the pre-write guard, not rollback.
     sender = AccountFactory()
     receiver = AccountFactory()
     with pytest.raises(InsufficientFundsError):

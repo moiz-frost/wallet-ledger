@@ -22,7 +22,7 @@ class TransferAdmin(admin.ModelAdmin):
     def ledger_legs(self, obj):
         rows = LedgerEntry.objects.filter(reference=str(obj.id)).select_related("account").order_by("id")
         if not rows:
-            return "— none posted —"
+            return "- none posted -"
         body = format_html_join(
             "",
             "<tr><td>{}</td><td>{}</td><td style='text-align:right'>{}</td>"
@@ -38,7 +38,7 @@ class TransferAdmin(admin.ModelAdmin):
     def events(self, obj):
         rows = OutboxEvent.objects.filter(aggregate_id=str(obj.id)).order_by("id")
         if not rows:
-            return "— none —"
+            return "- none -"
         return format_html_join(
             mark_safe("<br>"), "{} [{}] @ {}",
             ((e.event_type, e.status, e.created_at.isoformat()) for e in rows))

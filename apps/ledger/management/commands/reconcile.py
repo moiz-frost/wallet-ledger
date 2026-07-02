@@ -9,7 +9,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         violations = reconcile()
         if not violations:
-            self.stdout.write(self.style.SUCCESS("reconciliation OK — all invariants hold"))
+            self.stdout.write(self.style.SUCCESS("reconciliation OK - all invariants hold"))
             return
         for v in violations:
             self.stderr.write(self.style.ERROR(v))
