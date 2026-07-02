@@ -30,8 +30,8 @@ sequenceDiagram
 rows in sorted id order (serializes the balance read-modify-write; sorted order avoids `A→B`/`B→A`
 deadlock). Locks release when the transaction commits.
 
-**Idempotency (layers)** - the client key `UNIQUE(sender, idempotency_key)` makes step 2
-one-transfer-per-request; `UNIQUE(reference, direction)` on `ledger_entries` makes step 9
+**Idempotency (layers)** - the client `Idempotency-Key` is deduped in **Redis** (`SET NX`, 48h TTL) so
+step 2 is one-transfer-per-request; `UNIQUE(reference, direction)` on `ledger_entries` makes step 9
 exactly-once even under redelivery (a duplicate insert is a no-op); the account locks stop concurrent
 transfers overspending.
 

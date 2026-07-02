@@ -74,7 +74,7 @@ Interactive: **Swagger UI at http://localhost:8000/api/v1/docs/** (OpenAPI schem
 
 | Method | Path | Purpose | Auth | Returns |
 |---|---|---|---|---|
-| `POST` | `/accounts/` | create an account (owned by caller, unique `account_id`) | user | `201` (`409` if taken) |
+| `POST` | `/accounts/` | create an account (owned by caller; server-generated `account_id`) | user | `201` |
 | `POST` | `/transfers/` | initiate transfer (idempotent, async) | owner of sender | `202` (`200` on replay) |
 | `GET` | `/transfers/{id}/` | transfer status | party | `200` |
 | `GET` | `/accounts/{id}/balance/` | current balance | owner | `200` |
@@ -94,33 +94,37 @@ Error codes → HTTP: `bad_request` 400 · `validation_error` / `rule_violation`
 ## Assumptions
 
 1. **Same-currency only** (no FX) - currency is validated synchronously before enqueue.
-2. **Accounts are created via `POST /accounts`** (owned by the caller) or admin/seed; there is no
-   separate user-registration flow in scope. Wallets are funded from a SYSTEM clearing account.
+2. **Accounts are created via `POST /accounts`** (owned by the caller) or admin/seed; the public
+   `account_id` is **server-generated** (`acc_…`), not client-supplied. There is no separate
+   user-registration flow. Wallets are funded from a SYSTEM clearing account.
 3. **Auth is a simple token** (per the brief) - no registration, refresh, or RBAC; one token = one user.
 4. **Money is integer minor units** (fils/cents); the client sends `amount_minor`. No float/decimal money.
 5. **Single Postgres primary, single region** - strong consistency over throughput; read replicas /
    sharding are designed-for ([DESIGN.md](DESIGN.md) §6), not deployed.
-6. **Only the core transfer is asynchronous.** Topup and reverse are *designed* as synchronous admin
-   operations but are **not implemented** in this build.
-7. **Redis is trusted "enough" as a broker**, backstopped by DB-as-source-of-truth + a reconciliation
+6. **Only the core transfer is in scope.** Topup and reverse are out of scope (the reversal scaffolding
+   was removed to keep the model to what's built).
+7. **Idempotency is Redis-backed** (`SET NX`, 48h TTL) - Redis is the *sole* dedup store, so production
+   must run it with AOF persistence; a key lost inside the window could allow a duplicate transfer. The
+   worker's exactly-once posting (ledger `UNIQUE(reference, direction)`) is unaffected.
+8. **Redis is trusted "enough" as a broker**, backstopped by DB-as-source-of-truth + a reconciliation
    job - the broker delivers work, the DB holds truth.
-8. **The local stack runs with `DEBUG=True`.** Production hardening (real `SECRET_KEY`, SSL/HSTS, the
+9. **The local stack runs with `DEBUG=True`.** Production hardening (real `SECRET_KEY`, SSL/HSTS, the
    restricted append-only DB role, tight `ALLOWED_HOSTS`) is gated on `DEBUG=False` and documented, not
    the default local posture.
 
 ## Trade-offs
 
-The full decision log - 13 decisions, each with its rejected alternative - is in
+The full decision log - each with its rejected alternative - is in
 **[DESIGN.md §8](DESIGN.md)**. The load-bearing ones:
 
 | Decision | Chosen | Over | Why / cost |
 |---|---|---|---|
 | Deployment | Single-domain modular monolith | Microservices | No distributed txn for atomic debit+credit; lose independent deploy/scale. |
 | Balance | Derived from `balance_after` | Mutable balance column | Append-only, drift-free, free history; a balance read is a latest-entry lookup, not O(1). |
-| Event delivery | Transactional outbox + inbox | Direct enqueue | No lost/rolled-back events + a durable audit log; cost is more moving parts (relay/sweeper/ack). |
-| Idempotency | Client key + `UNIQUE`; duplicate → replay | Idempotency table / `409` | Minimal; a key reused for a *different* op replays the original. |
+| Event delivery | Transactional outbox | Direct enqueue | No lost/rolled-back events + a durable audit log; cost is more moving parts (relay/sweeper). |
+| Idempotency | Redis `SET NX`, 48h TTL; duplicate → replay, 409 on conflicting body | DB unique / idempotency table | Throughput + bounded memory; Redis-only, so needs AOF (a lost key could double-create). |
 | Concurrency | Pessimistic per-row lock, ascending-id order | Optimistic / advisory locks | Deadlock-safe; serializes a hot account (the write ceiling). |
-| DB constraints | Minimal - validate in app, keep only idempotency uniques | Full DB constraints | Throughput + shard-friendly; relies on app code + reconciliation. |
+| DB constraints | Minimal - validate in app, keep only integrity/dedup constraints | Full DB constraints | Throughput + shard-friendly; relies on app code + reconciliation. Kept: `account_id` unique, ledger `UNIQUE(reference,direction)`, `amount_minor > 0`. |
 | Consistency | Strong (single primary + locks) | Eventual / sharded up front | Correct for money; shard only when scale genuinely demands it. |
 
 ---
@@ -185,7 +189,7 @@ apps/
   accounts/   accounts + balance/ledger APIs
   ledger/     ledger_entries + double-entry posting service + reconciliation
   transfers/  transfers + transfer API + the async worker
-  events/     outbox/inbox models + relay + sweeper
+  events/     outbox model + relay + sweeper + dead-letter
   common/     envelope, exceptions, throttling, observability
   playground/ DEBUG-only interactive tester (page + dev endpoints)
 config/       settings, urls, celery
