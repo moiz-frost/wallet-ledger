@@ -16,9 +16,11 @@ class DomainError(Exception):
     status_code = 500
     message = "An unexpected error occurred."
 
-    def __init__(self, message=None, *, details=None):
+    def __init__(self, message=None, *, details=None, code=None):
         self.message = message or self.message
         self.details = details
+        if code:
+            self.code = code
         super().__init__(self.message)
 
 
@@ -26,6 +28,14 @@ class InsufficientFundsError(DomainError):
     code = "insufficient_funds"
     status_code = 422
     message = "Insufficient funds."
+
+
+class ConflictError(DomainError):
+    """409 — a uniqueness/idempotency conflict (pass a specific ``code`` per call site)."""
+
+    code = "conflict"
+    status_code = 409
+    message = "Conflict."
 
 
 class RuleViolationError(DomainError):

@@ -1,11 +1,13 @@
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
-from rest_framework import serializers
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.accounts import services
 from apps.accounts.models import Account
+from apps.accounts.serializers import AccountCreateSerializer
 from apps.ledger.models import LedgerEntry
 
 LEDGER_PAGE = 50
@@ -16,6 +18,32 @@ def _account_or_404(account_id):
     if account is None:
         raise NotFound(f"Account {account_id} not found.")
     return account
+
+
+@extend_schema(
+    summary="Create an account",
+    request=AccountCreateSerializer,
+    responses={201: inline_serializer("AccountCreated", {
+        "account_id": serializers.CharField(),
+        "currency": serializers.CharField(),
+        "account_type": serializers.CharField(),
+        "status": serializers.CharField(),
+    })},
+)
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def create_account(request):
+    serializer = AccountCreateSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)  # → 422 validation_error
+    data = serializer.validated_data
+    account = services.create_account(  # → 409 account_exists on duplicate account_id
+        account_id=data["account_id"], currency=data["currency"], owner_id=request.user.id)
+    return Response({
+        "account_id": account.account_id,
+        "currency": account.currency,
+        "account_type": account.account_type,
+        "status": account.status,
+    }, status=status.HTTP_201_CREATED)
 
 
 @extend_schema(

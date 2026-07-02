@@ -124,3 +124,31 @@ def test_api_account_not_found_404(api_client):
     resp = api_client.get("/api/v1/accounts/nope/balance/")
     assert resp.status_code == 404
     assert resp.json()["error"]["code"] == "not_found"
+
+
+# --- API: create account -------------------------------------------------------
+
+@pytest.mark.django_db
+def test_api_create_account(api_client, api_user):
+    resp = api_client.post("/api/v1/accounts/", {"account_id": "wallet-1", "currency": "AED"}, format="json")
+    assert resp.status_code == 201
+    data = resp.json()["data"]
+    assert data["account_id"] == "wallet-1"
+    assert data["status"] == "ACTIVE"
+    acct = Account.objects.get(account_id="wallet-1")
+    assert acct.owner_id == api_user.id
+    assert acct.account_type == Account.Type.USER
+
+
+@pytest.mark.django_db
+def test_api_create_account_duplicate_id_409(api_client):
+    AccountFactory(account_id="taken")
+    resp = api_client.post("/api/v1/accounts/", {"account_id": "taken", "currency": "AED"}, format="json")
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "account_exists"
+
+
+@pytest.mark.django_db
+def test_api_create_account_requires_auth():
+    resp = APIClient().post("/api/v1/accounts/", {"account_id": "x", "currency": "AED"}, format="json")
+    assert resp.status_code == 401
