@@ -62,22 +62,27 @@ def dead_letter_transfer(public_id, reason="processing_error"):
 
 
 def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_key, requester_id):
-    """Accept a transfer synchronously. Returns (transfer, created). Client idempotency is Redis-backed."""
+    """Accept a transfer synchronously. Returns (transfer, created).
+    Redis idempotency is checked + claimed (atomic SET NX) BEFORE any mutable account-state check or DB
+    write, so a duplicate replays the original instead of being re-validated against current state."""
+    # Pure/immutable checks stay ahead of the claim (deterministic from the body + fixed account fields).
+    # Ownership gates the replay too, so a non-owner can never replay someone else's transfer.
     check_amount_positive(amount_minor)
     check_distinct_accounts(sender.id, receiver.id)
     check_currencies_match(currency, sender.currency, receiver.currency)
-    check_accounts_active(sender.status, receiver.status)
     if sender.owner_id != requester_id:  # authorization is a business rule -> lives in the service
         raise AuthorizationError("You do not own the sender account.")
 
     fp = idempotency.fingerprint(receiver.id, amount_minor, currency)
     if not idempotency.claim(_SCOPE, sender.id, idempotency_key):
-        # Seen before: replay the original (200), or 409 (different body / still in progress).
+        # Seen before: replay the original (200), or 409 (different body / still in progress). Resolved
+        # from Redis before any account-state read, so an account frozen since accept still replays.
         return idempotency.resolve_existing(_SCOPE, sender.id, idempotency_key, fp, Transfer)
 
     try:
-        # Fast, advisory balance check - fail the API early. The worker re-checks authoritatively.
-        balance = LedgerEntry.balance_for(sender.id)
+        # First delivery only: mutable-state checks run under the claim (worker re-checks authoritatively).
+        check_accounts_active(sender.status, receiver.status)
+        balance = LedgerEntry.balance_for(sender.id)  # fast, advisory - fail the API early
         if balance < amount_minor:
             raise InsufficientFundsError(details={"shortfall_minor": amount_minor - balance})
         with transaction.atomic():

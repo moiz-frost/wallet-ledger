@@ -103,6 +103,23 @@ def test_initiate_duplicate_key_replays():
 
 
 @pytest.mark.django_db
+def test_initiate_replay_after_account_frozen_still_replays():
+    # Redis-first: a duplicate of an accepted transfer replays the original (200/created=False) even if
+    # the sender was frozen after acceptance. The account-state check runs only on the first delivery.
+    sender, receiver = AccountFactory(), AccountFactory()
+    _fund(sender, 1000)
+    t1, c1 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                               currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
+    assert c1 is True
+    sender.status = Account.Status.FROZEN
+    sender.save(update_fields=["status", "updated_at"])
+    t2, c2 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
+                               currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
+    assert c2 is False and t2.id == t1.id  # replay, not a rule_violation
+    assert Transfer.objects.count() == 1
+
+
+@pytest.mark.django_db
 def test_initiate_insufficient_balance_fails_fast():
     sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
     with pytest.raises(InsufficientFundsError):
