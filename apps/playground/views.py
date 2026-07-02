@@ -20,6 +20,7 @@ from apps.ledger.models import LedgerEntry
 from apps.ledger.reconciliation import reconcile
 from apps.ledger.services import post_double_entry
 from apps.transfers.models import Transfer
+from apps.transfers.services import initiate_transfer
 from apps.transfers.tasks import sweep_stuck_transfers
 
 
@@ -102,6 +103,50 @@ def relay(request):
 @require_POST
 def sweep(request):
     return JsonResponse({"re_enqueued": sweep_stuck_transfers()})
+
+
+@_dev_only
+@csrf_exempt
+@require_POST
+def dead_letter(request):
+    """Outbox dead-letter demo: initiate a real transfer, then make its TransferRequested event fail to
+    publish on every relay run until the relay gives up and marks it DEAD (after OUTBOX_MAX_ATTEMPTS)."""
+    from unittest.mock import patch
+
+    _, sender, receiver = _provision(100000)
+    transfer, _ = initiate_transfer(
+        sender=sender, receiver=receiver, amount_minor=25000, currency="AED",
+        idempotency_key=f"dlq-{_sfx()}", requester_id=sender.owner_id,
+    )
+    event = OutboxEvent.objects.get(aggregate_id=str(transfer.public_id), event_type="TransferRequested")
+    max_attempts = settings.OUTBOX_MAX_ATTEMPTS
+    # Simulate an unreachable broker: every publish attempt raises. Fast-forward this event past its
+    # backoff each run so the real relay retries it to exhaustion (others just back off out of the batch).
+    with patch("apps.transfers.tasks.process_transfer_task.delay",
+               side_effect=RuntimeError("broker unreachable")):
+        for _ in range(max_attempts):
+            OutboxEvent.objects.filter(id=event.id).update(available_at=timezone.now())
+            relay_outbox()
+            event.refresh_from_db()
+            if event.status == OutboxEvent.Status.DEAD:
+                break
+    return JsonResponse({
+        "transfer_id": str(transfer.public_id),
+        "event": {"type": event.event_type, "status": event.status, "attempts": event.attempts},
+        "max_attempts": max_attempts,
+    })
+
+
+@_dev_only
+@csrf_exempt
+@require_POST
+def replay_dead(request):
+    """Recover dead-lettered outbox events (the manage.py replay_dead_events / admin action): reset every
+    DEAD event to PENDING, then a normal relay publishes them so the worker can finish the transfer."""
+    reset = OutboxEvent.objects.filter(status=OutboxEvent.Status.DEAD).update(
+        status=OutboxEvent.Status.PENDING, available_at=timezone.now(), attempts=0)
+    published = relay_outbox()
+    return JsonResponse({"reset": reset, "published": published})
 
 
 @_dev_only

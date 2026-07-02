@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 
 from apps.accounts.models import Account
@@ -37,6 +39,23 @@ def test_transfer_detail_returns_full_picture(client, settings):
     assert len(detail["ledger"]) == 2
     assert {e["direction"] for e in detail["ledger"]} == {"DEBIT", "CREDIT"}
     assert "TransferCompleted" in [e["event_type"] for e in detail["events"]]
+
+
+@pytest.mark.django_db
+def test_dead_letter_then_replay_recovers(client, settings):
+    settings.DEBUG = True
+    # Dead-letter: the TransferRequested event fails to publish until the relay gives up (-> DEAD).
+    d = client.post("/playground/api/dead-letter").json()
+    assert d["event"]["status"] == "DEAD"
+    assert d["event"]["attempts"] == d["max_attempts"]
+    detail = client.get(f"/playground/api/transfer/{d['transfer_id']}").json()
+    assert detail["transfer"]["status"] == "PENDING"  # stuck: worker never enqueued
+    assert detail["ledger"] == []                      # nothing posted
+    # Replay: DEAD -> PENDING, then a normal relay re-publishes it (delay patched -> no real broker/worker).
+    with patch("apps.transfers.tasks.process_transfer_task.delay") as delay:
+        rp = client.post("/playground/api/replay-dead").json()
+    assert rp["reset"] >= 1 and rp["published"] >= 1
+    delay.assert_called()  # the recovered TransferRequested was re-enqueued to the worker
 
 
 @pytest.mark.django_db

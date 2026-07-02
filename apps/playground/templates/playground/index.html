@@ -48,6 +48,7 @@
   .badge.FAILED { background:rgba(255,92,104,.18); color:var(--err); }
   .badge.PENDING,.badge.PROCESSING { background:rgba(224,165,59,.18); color:var(--warn); }
   .badge.DEBIT { background:rgba(76,141,255,.18); color:var(--acc); }
+  .badge.DEAD { background:rgba(255,92,104,.28); color:#ff8a92; border:1px solid var(--err); }
 </style>
 </head>
 <body>
@@ -68,6 +69,7 @@
     <div class="card"><h3>Concurrency / no double-spend</h3><p>5 parallel transfers, funds for one → exactly one COMPLETED, rest FAILED.</p><button data-action="concurrency">Run</button></div>
     <div class="card"><h3>Rate limit</h3><p>Fire rapidly until 429 (dev limit 15/min per user).</p><button data-action="rateLimit">Run</button></div>
     <div class="card"><h3>Sweeper recovery</h3><p>A transfer stuck in PROCESSING (crashed worker) → run the sweeper → recovered.</p><button data-action="sweeperRecovery">Run</button></div>
+    <div class="card"><h3>Dead-letter &amp; replay</h3><p>An outbox event whose publish keeps failing is retried, dead-lettered (DEAD) after the cap, then replayed to recover.</p><button data-action="deadLetter">Run</button></div>
     <div class="card"><h3>Reconciliation</h3><p>Verify the whole ledger: per-account, per-transaction, and system-wide zero-sum.</p><button data-action="reconcile">Run</button></div>
   </section>
   <section class="output"><div id="out"><div class="empty">Pick a scenario on the left.</div></div></section>
@@ -97,6 +99,8 @@ const boot = (fund)=>jfetch('/playground/api/bootstrap'+(fund!=null?('?fund='+fu
 const relay = ()=>jfetch('/playground/api/relay', {method:'POST'});
 const sweep = ()=>jfetch('/playground/api/sweep', {method:'POST'});
 const stuckEp = ()=>jfetch('/playground/api/stuck', {method:'POST'});
+const deadLetterEp = ()=>jfetch('/playground/api/dead-letter', {method:'POST'});
+const replayDeadEp = ()=>jfetch('/playground/api/replay-dead', {method:'POST'});
 const reconcileEp = ()=>jfetch('/playground/api/reconcile', {method:'POST'});
 const picture = (id)=>jfetch('/playground/api/transfer/'+id);
 
@@ -215,6 +219,19 @@ const SCENARIOS = {
     const {json:sw}=await sweep(); note('re-enqueued '+sw.re_enqueued);
     step('Poll until recovered (COMPLETED)…');
     renderPicture(await pollTransfer(s.transfer_id));
+  },
+  async deadLetter(){
+    step('Initiate a transfer (writes a TransferRequested outbox event), then simulate an unreachable broker');
+    const {json:d}=await deadLetterEp();
+    note('transfer '+d.transfer_id);
+    line('<div class="card2 err">Outbox event <b>'+esc(d.event.type)+'</b> failed to publish '+d.event.attempts+'x → relay gave up after '+d.max_attempts+' attempts → '+badge('DEAD')+'. It is parked in the dead-letter queue, not retried; the transfer is stuck PENDING (worker never enqueued).</div>');
+    step('Inspect the transfer: DEAD event, nothing posted to the ledger');
+    renderPicture((await picture(d.transfer_id)).json);
+    step('Operator replays dead events (manage.py replay_dead_events / admin action) → DEAD → PENDING → publish');
+    const {json:rp}=await replayDeadEp();
+    note('reset '+rp.reset+' dead event(s) → PENDING; relay then published '+rp.published);
+    step('Poll until the recovered transfer COMPLETES…');
+    renderPicture(await pollTransfer(d.transfer_id));
   },
   async reconcile(){
     step('Run ledger reconciliation over the whole database');
