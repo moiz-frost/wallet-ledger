@@ -93,7 +93,9 @@ amount, currency)`:
 ### A3. Rejected by a guard → `4xx`, no transfer row
 Any guard above raises before the create, so no `Transfer` and no outbox event exist. On a guard failure
 *after* the claim (accounts-active or balance, first delivery), `initiate_transfer` calls
-`idempotency.release` so a corrected retry with the same key is not blocked.
+`idempotency.release` so a corrected retry with the same key is not blocked. An **unexpected** error
+(non-domain, non-DRF - e.g. Redis or the DB unreachable) maps to `500 internal_error`; a post-claim
+failure still releases the key first. See the full HTTP surface below.
 
 ### A4. Insufficient funds at accept (fast-check) → `422 insufficient_funds`
 Advisory `LedgerEntry.balance_for(sender)` < amount → `InsufficientFundsError`, key released, no row
@@ -190,8 +192,42 @@ transfer that actually did post just no-ops. Covered by `test_sweeper_recovers_c
 ### D2. Reconciliation → detect, never fix
 `reconcile_task` (300s, also `manage.py reconcile`) verifies, from `ledger_entries`:
 per-account `balance_after` = running signed sum (USER never negative), per-`reference` (per-movement)
-zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. It logs and returns any violations
-and **never auto-mutates** - detection and alerting only.
+zero-sum, and system-wide `SUM(credits) == SUM(debits)` per currency. `reconcile()` is pure and **never
+mutates the ledger**; each pass persists a `ReconciliationRun` audit row (`ok` / `violation_count` /
+`violations`) so there is durable proof the check ran and what it found, and any violations are logged
+for alerting.
+
+**Beat tasks under infra outages**: all three (relay, sweeper, reconcile) are safe if the DB or broker is
+down - the run fails loudly (Celery logs it) with no partial state change (relay's `FOR UPDATE SKIP
+LOCKED` batch rolls back, the sweeper only enqueues, reconcile is read-only) and self-heals on the next
+tick. At-least-once redelivery of a beat task is a benign idempotent re-run.
+
+---
+
+## Failure surface (synchronous HTTP)
+
+Every failure the API can return. All except the last row are wrapped in the standard error envelope
+`{"error": {"code", "message", "details"?}}` by `apps/common/exceptions.py::exception_handler`.
+
+| HTTP | code | Trigger |
+|---|---|---|
+| 400 | `bad_request` | Missing `Idempotency-Key` (`HasIdempotencyKey`), or an unparseable JSON body (`JSON parse error - …`) |
+| 401 | `unauthorized` | No / invalid auth token |
+| 403 | `forbidden` | Not the sender's owner on create (service check); not a party to the transfer on `GET /transfers/{id}/` (`IsTransferParty`) |
+| 404 | `not_found` | Unknown `sender`/`receiver` account (create); unknown transfer `public_id` (detail - raised **before** the party check so a non-party can't distinguish "missing" from "not yours") |
+| 405 | `method_not_allowed` | Wrong verb (non-POST on create, non-GET on detail) |
+| 406 | `not_acceptable` | `Accept` header incompatible with the JSON renderer |
+| 409 | `idempotency_key_conflict` / `idempotency_in_progress` | Reused key with a different body / winner still mid-create (A2) |
+| 415 | `unsupported_media_type` | Request body is not JSON |
+| 422 | `validation_error` | Malformed body / unknown or bad currency (serializer; `details` carries the field errors) |
+| 422 | `rule_violation` | amount ≤ 0, same account, or currency mismatch |
+| 422 | `insufficient_funds` | Sender balance < amount at accept (advisory fast-check, A4) |
+| 429 | `rate_limited` | Over the per-user transfer throttle (`Retry-After` preserved) |
+| 500 | `internal_error` | Any non-domain, non-DRF exception (Redis/DB unreachable, a bug). A bare `DomainError` left at its base defaults also lands here |
+| 404 (plain) | *(no envelope)* | A non-UUID `{id}` segment fails the `<uuid:public_id>` route → Django's default 404 - the one error **not** wrapped in the envelope, because it never reaches DRF |
+
+Async failures are terminal in the transfer/event **state**, not HTTP: `FAILED(insufficient_funds |
+rule_violation | processing_error)` (C3/C4/C6) and the event `DEAD` (B2). See the coverage table below.
 
 ---
 
@@ -209,7 +245,10 @@ stateDiagram-v2
 ```
 
 A financial operation always ends `COMPLETED`, `FAILED`, or (for its event) `DEAD` - never silently
-dropped.
+dropped. One defensive edge: a worker task handed a `public_id` with **no** `Transfer` row raises
+`Transfer.DoesNotExist`, retries, then gives up with nothing to mark and no alert - the sole
+"silently dropped" path. It writes no ledger rows, so reconciliation is unaffected, and in normal
+operation the relay/sweeper only ever enqueue ids that were committed, so it is unreachable.
 
 ## Idempotency, in layers
 
@@ -219,9 +258,12 @@ dropped.
 
 **Known Redis-only crash windows** (the deliberate trade in DESIGN.md §8, not bugs): if the API process
 dies between the DB commit and `idempotency.record`, the key stays `PENDING` and self-heals after the
-60s claim TTL - a retry after that could create a second transfer. Closing this fully needs a durable DB
-idempotency binding (a `UNIQUE(sender_id, idempotency_key)` on `transfers`), which we intentionally do
-not add so client idempotency stays Redis-only.
+60s claim TTL - a retry after that could create a second transfer. The same applies if `record` itself
+raises after the commit (Redis down at that instant): the client sees a `500` even though the transfer is
+durably committed and will still be relayed and processed, and the unbound key can let a same-key retry
+duplicate once the TTL lapses. Closing this fully needs a durable DB idempotency binding (a
+`UNIQUE(sender_id, idempotency_key)` on `transfers`), which we intentionally do not add so client
+idempotency stays Redis-only.
 
 ## Flow → outcome → coverage
 
