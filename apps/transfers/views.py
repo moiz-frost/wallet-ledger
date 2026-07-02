@@ -37,12 +37,10 @@ def create_transfer(request):
     serializer.is_valid(raise_exception=True)  # → 422 validation_error
     data = serializer.validated_data
     sender = account_or_404(data["sender_account_id"])
-    if sender.owner_id != request.user.id:
-        raise PermissionDenied("You do not own the sender account.")
     receiver = account_or_404(data["receiver_account_id"])
-    transfer, created = initiate_transfer(
+    transfer, created = initiate_transfer(  # service enforces sender-ownership → 403
         sender=sender, receiver=receiver, amount_minor=data["amount_minor"],
-        currency=data["currency"], idempotency_key=idempotency_key,
+        currency=data["currency"], idempotency_key=idempotency_key, requester_id=request.user.id,
     )
     body = {"transfer_id": str(transfer.id), "status": transfer.status}
     return Response(body, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK)

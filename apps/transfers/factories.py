@@ -10,7 +10,6 @@ class TransferFactory(factory.django.DjangoModelFactory):
     class Meta:
         model = Transfer
 
-    idempotency_key = factory.Sequence(lambda n: f"idem_{n}")
     sender = factory.SubFactory(AccountFactory)
     receiver = factory.SubFactory(AccountFactory)
     amount_minor = 100

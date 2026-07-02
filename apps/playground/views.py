@@ -84,10 +84,10 @@ def stuck(request):
     token, sender, receiver = _provision(fund)
     t = Transfer.objects.create(
         sender=sender, receiver=receiver, amount_minor=25000, currency="AED",
-        idempotency_key=f"stuck-{_sfx()}", status=Transfer.Status.PROCESSING, attempts=1,
+        status=Transfer.Status.PROCESSING, attempts=1,
     )
     old = timezone.now() - timedelta(seconds=600)  # older than STUCK_AFTER_SECONDS → sweep-eligible
-    Transfer.objects.filter(id=t.id).update(updated_at=old, processing_started_at=old)
+    Transfer.objects.filter(id=t.id).update(updated_at=old)
     return JsonResponse({"token": token, "transfer_id": str(t.id),
                          "sender": sender.account_id, "receiver": receiver.account_id})
 

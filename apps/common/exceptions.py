@@ -38,6 +38,14 @@ class ConflictError(DomainError):
     message = "Conflict."
 
 
+class AuthorizationError(DomainError):
+    """403 - the caller is authenticated but not permitted (e.g. not the sender's owner)."""
+
+    code = "forbidden"
+    status_code = 403
+    message = "You are not permitted to perform this action."
+
+
 class RuleViolationError(DomainError):
     """Shared 422 for business-rule violations (amount, owner↔type, currency, …)."""
 

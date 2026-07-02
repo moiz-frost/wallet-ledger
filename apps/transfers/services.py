@@ -6,12 +6,13 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
-from apps.common.exceptions import ConflictError, DomainError, InsufficientFundsError
+from apps.common.exceptions import AuthorizationError, DomainError, InsufficientFundsError
 from apps.common.observability import set_correlation_id
 from apps.events.models import OutboxEvent
 from apps.ledger.models import LedgerEntry
 from apps.ledger.services import post_double_entry
 from apps.ledger.validators import check_amount_positive
+from apps.transfers import idempotency
 from apps.transfers.models import Transfer
 from apps.transfers.validators import (
     check_accounts_active,
@@ -20,15 +21,6 @@ from apps.transfers.validators import (
 )
 
 logger = logging.getLogger("wallet.transfers")
-
-
-def _replay(existing, *, receiver_id, amount_minor, currency):
-    """A reused key must carry the SAME request, else it's a conflict (409), not a replay."""
-    if (existing.receiver_id != receiver_id or existing.amount_minor != amount_minor
-            or existing.currency != currency):
-        raise ConflictError("Idempotency-Key reused with a different request.",
-                            code="idempotency_key_conflict")
-    return existing, False
 
 
 def _event_payload(transfer):
@@ -66,37 +58,37 @@ def dead_letter_transfer(transfer_id, reason="processing_error"):
         logger.error("transfer dead-lettered transfer_id=%s reason=%s", transfer_id, reason)
 
 
-@transaction.atomic
-def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_key):
-    """Accept a transfer synchronously. Returns (transfer, created)."""
+def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_key, requester_id):
+    """Accept a transfer synchronously. Returns (transfer, created). Idempotency is Redis-backed."""
     check_amount_positive(amount_minor)
     check_distinct_accounts(sender.id, receiver.id)
     check_currencies_match(currency, sender.currency, receiver.currency)
     check_accounts_active(sender.status, receiver.status)
+    if sender.owner_id != requester_id:  # authorization is a business rule → lives in the service
+        raise AuthorizationError("You do not own the sender account.")
 
-    # Replay a prior request for this key without re-checking balance (409 if the body differs).
-    existing = Transfer.objects.filter(sender=sender, idempotency_key=idempotency_key).first()
-    if existing is not None:
-        return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
-
-    # Fast, advisory balance check - fail the API early. The worker re-checks authoritatively.
-    balance = LedgerEntry.balance_for(sender.id)
-    if balance < amount_minor:
-        raise InsufficientFundsError(details={"shortfall_minor": amount_minor - balance})
+    fp = idempotency.fingerprint(receiver.id, amount_minor, currency)
+    if not idempotency.claim(sender.id, idempotency_key):
+        # Seen before: replay the original (200), or 409 (different body / still in progress).
+        return idempotency.resolve_existing(sender.id, idempotency_key, fp, Transfer)
 
     try:
-        with transaction.atomic():  # savepoint: an idempotency race raises here without poisoning
+        # Fast, advisory balance check - fail the API early. The worker re-checks authoritatively.
+        balance = LedgerEntry.balance_for(sender.id)
+        if balance < amount_minor:
+            raise InsufficientFundsError(details={"shortfall_minor": amount_minor - balance})
+        with transaction.atomic():
             transfer = Transfer.objects.create(
-                sender=sender, receiver=receiver, amount_minor=amount_minor,
-                currency=currency, idempotency_key=idempotency_key,
+                sender=sender, receiver=receiver, amount_minor=amount_minor, currency=currency,
             )
-    except IntegrityError:
-        existing = Transfer.objects.get(sender=sender, idempotency_key=idempotency_key)
-        return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
-
-    OutboxEvent.objects.create(
-        event_type="TransferRequested", aggregate_id=str(transfer.id), payload=_event_payload(transfer),
-    )
+            OutboxEvent.objects.create(
+                event_type="TransferRequested", aggregate_id=str(transfer.id),
+                payload=_event_payload(transfer),
+            )
+    except Exception:
+        idempotency.release(sender.id, idempotency_key)  # free the key so a corrected retry works
+        raise
+    idempotency.record(sender.id, idempotency_key, str(transfer.id), fp)
     logger.info("transfer accepted transfer_id=%s sender=%s receiver=%s amount=%s",
                 transfer.id, transfer.sender_id, transfer.receiver_id, amount_minor)
     return transfer, True
@@ -112,7 +104,7 @@ def process_transfer(transfer_id):
 
     # Best-effort claim for observability + sweeper recovery (only the first delivery flips PENDING).
     Transfer.objects.filter(id=transfer_id, status=Transfer.Status.PENDING).update(
-        status=Transfer.Status.PROCESSING, processing_started_at=timezone.now(),
+        status=Transfer.Status.PROCESSING,
         attempts=F("attempts") + 1, updated_at=timezone.now(),
     )
 

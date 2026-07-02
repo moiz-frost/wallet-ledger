@@ -30,7 +30,7 @@ def test_transfer_detail_returns_full_picture(client, settings):
     sender = Account.objects.get(account_id=b["sender"]["account_id"])
     receiver = Account.objects.get(account_id=b["receiver"]["account_id"])
     t, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=400,
-                             currency="AED", idempotency_key="pg-k1")
+                             currency="AED", idempotency_key="pg-k1", requester_id=sender.owner_id)
     process_transfer(str(t.id))
     detail = client.get(f"/playground/api/transfer/{t.id}").json()
     assert detail["transfer"]["status"] == "COMPLETED"

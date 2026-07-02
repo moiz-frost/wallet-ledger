@@ -21,5 +21,5 @@ class TransferSerializer(serializers.ModelSerializer):
         model = Transfer
         fields = [
             "transfer_id", "status", "kind", "amount_minor", "currency", "failure_reason",
-            "ledger_transaction_id", "reverses_transfer_id", "created_at", "updated_at", "completed_at",
+            "ledger_transaction_id", "created_at", "updated_at", "completed_at",
         ]

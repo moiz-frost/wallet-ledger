@@ -50,31 +50,6 @@ def test_create_transfer_defaults():
     assert t.id.version == 7  # UUIDv7
 
 
-# --- DB uniques -----------------------------------------------------------------
-
-@pytest.mark.django_db
-def test_idempotency_unique_per_sender():
-    sender = AccountFactory()
-    TransferFactory(sender=sender, idempotency_key="k1")
-    with pytest.raises(IntegrityError), transaction.atomic():
-        TransferFactory(sender=sender, idempotency_key="k1")
-
-
-@pytest.mark.django_db
-def test_same_idempotency_key_different_sender_ok():
-    TransferFactory(idempotency_key="k1")  # distinct sender via SubFactory
-    TransferFactory(idempotency_key="k1")  # distinct sender via SubFactory
-    assert Transfer.objects.filter(idempotency_key="k1").count() == 2
-
-
-@pytest.mark.django_db
-def test_one_reversal_per_transfer():
-    original = TransferFactory()
-    TransferFactory(kind=Transfer.Kind.REVERSAL, reverses_transfer=original)
-    with pytest.raises(IntegrityError), transaction.atomic():
-        TransferFactory(kind=Transfer.Kind.REVERSAL, reverses_transfer=original)
-
-
 # --- business-domain validators: pure, no DB -----------------------------------
 
 def test_distinct_accounts():
@@ -108,7 +83,7 @@ def test_initiate_creates_pending_and_outbox():
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, created = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                          currency="AED", idempotency_key="k1")
+                                          currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     assert created is True
     assert transfer.status == Transfer.Status.PENDING
     assert OutboxEvent.objects.filter(event_type="TransferRequested",
@@ -120,9 +95,9 @@ def test_initiate_duplicate_key_replays():
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     t1, c1 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                               currency="AED", idempotency_key="k1")
+                               currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     t2, c2 = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                               currency="AED", idempotency_key="k1")
+                               currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     assert c1 is True and c2 is False and t1.id == t2.id
     assert Transfer.objects.count() == 1
     assert OutboxEvent.objects.filter(event_type="TransferRequested").count() == 1
@@ -133,7 +108,7 @@ def test_initiate_insufficient_balance_fails_fast():
     sender, receiver = AccountFactory(), AccountFactory()  # sender balance 0
     with pytest.raises(InsufficientFundsError):
         initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
-                          currency="AED", idempotency_key="k1")
+                          currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     assert Transfer.objects.count() == 0
 
 
@@ -144,7 +119,7 @@ def test_process_completes_and_moves_balance():
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     process_transfer(transfer.id)
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.COMPLETED
@@ -159,7 +134,7 @@ def test_process_idempotent_on_redelivery():
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     process_transfer(transfer.id)
     process_transfer(transfer.id)  # redelivery → no double-post
     assert _balance(sender) == 700
@@ -239,7 +214,7 @@ def test_end_to_end_initiate_relay_process(celery_eager):
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     relay_outbox()  # enqueues process_transfer_task, which runs eagerly
     transfer.refresh_from_db()
     assert transfer.status == Transfer.Status.COMPLETED
@@ -339,7 +314,7 @@ def test_api_get_transfer_detail(api_client, api_user):
     sender, receiver = AccountFactory(owner=api_user), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     resp = api_client.get(f"/api/v1/transfers/{transfer.id}/")
     assert resp.status_code == 200
     assert resp.json()["data"]["transfer_id"] == str(transfer.id)
@@ -375,7 +350,7 @@ def test_concurrent_double_process_posts_once():
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     tid = str(transfer.id)
 
     start = threading.Barrier(2)
@@ -447,7 +422,8 @@ def test_ledger_stays_consistent_under_concurrent_transfers():
     def run_one(src, dst, amount, key):
         try:
             transfer, _ = initiate_transfer(sender=accounts[src], receiver=accounts[dst],
-                                            amount_minor=amount, currency="AED", idempotency_key=key)
+                                            amount_minor=amount, currency="AED", idempotency_key=key,
+                                            requester_id=accounts[src].owner_id)
             process_transfer(transfer.id)
         except InsufficientFundsError:
             pass  # rejected at the sync fast-check - fine
@@ -476,7 +452,8 @@ def test_concurrent_same_idempotency_key_creates_one_transfer():
         start.wait()
         try:
             transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
-                                            currency="AED", idempotency_key="same-key")
+                                            currency="AED", idempotency_key="same-key",
+                                            requester_id=sender.owner_id)
             ids.append(str(transfer.id))
         finally:
             connection.close()
@@ -487,7 +464,7 @@ def test_concurrent_same_idempotency_key_creates_one_transfer():
     for t in threads:
         t.join()
 
-    assert Transfer.objects.filter(sender=sender, idempotency_key="same-key").count() == 1
+    assert Transfer.objects.filter(sender=sender).count() == 1
     assert len(set(ids)) == 1  # all five got the same transfer id
 
 
@@ -497,7 +474,7 @@ def test_sweeper_recovers_crashed_processing_transfer(celery_eager):
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=300,
-                                    currency="AED", idempotency_key="k1")
+                                    currency="AED", idempotency_key="k1", requester_id=sender.owner_id)
     # Simulate a crash after the PENDING→PROCESSING claim but before posting, aged past the threshold.
     Transfer.objects.filter(id=transfer.id).update(
         status=Transfer.Status.PROCESSING, updated_at=timezone.now() - timedelta(seconds=600))
@@ -518,7 +495,8 @@ def test_process_transfer_task_dead_letters_poison_message(celery_eager, monkeyp
     sender, receiver = AccountFactory(), AccountFactory()
     _fund(sender, 1000)
     transfer, _ = initiate_transfer(sender=sender, receiver=receiver, amount_minor=100,
-                                    currency="AED", idempotency_key="poison-key")
+                                    currency="AED", idempotency_key="poison-key",
+                                    requester_id=sender.owner_id)
 
     def boom(_tid):
         raise RuntimeError("db exploded")

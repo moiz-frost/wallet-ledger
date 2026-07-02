@@ -13,7 +13,6 @@ class LedgerEntry(models.Model):
     class Kind(models.TextChoices):
         TRANSFER = "TRANSFER", "Transfer"
         TOPUP = "TOPUP", "Topup"
-        REVERSAL = "REVERSAL", "Reversal"
         ADJUSTMENT = "ADJUSTMENT", "Adjustment"
 
     id = models.BigAutoField(primary_key=True)

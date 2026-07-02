@@ -14,7 +14,7 @@ class TransferAdmin(admin.ModelAdmin):
     list_display = ("id", "status", "kind", "sender", "receiver", "amount_minor",
                     "currency", "attempts", "failure_reason", "created_at", "completed_at")
     list_filter = ("status", "kind", "currency")
-    search_fields = ("id", "idempotency_key", "sender__account_id", "receiver__account_id")
+    search_fields = ("id", "sender__account_id", "receiver__account_id")
     ordering = ("-created_at",)
     readonly_fields = ("ledger_legs", "events")
 
