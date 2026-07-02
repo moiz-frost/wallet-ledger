@@ -10,11 +10,6 @@ from apps.ledger.models import LedgerEntry
 from apps.ledger.validators import check_amount_positive
 
 
-def _latest_balance(account):
-    last = LedgerEntry.objects.filter(account=account).order_by("-id").first()
-    return last.balance_after if last else 0
-
-
 @transaction.atomic
 def post_double_entry(*, reference, kind, debit_account, credit_account, amount_minor,
                       transaction_id=None, require_active=False):
@@ -34,8 +29,8 @@ def post_double_entry(*, reference, kind, debit_account, credit_account, amount_
             if acct.status != Account.Status.ACTIVE:
                 raise RuleViolationError(f"account {acct.account_id} is not active.")
 
-    debit_after = _latest_balance(debit) - amount_minor
-    credit_after = _latest_balance(credit) + amount_minor
+    debit_after = LedgerEntry.balance_for(debit.id) - amount_minor
+    credit_after = LedgerEntry.balance_for(credit.id) + amount_minor
     if debit.account_type == Account.Type.USER and debit_after < 0:
         raise InsufficientFundsError(details={"shortfall_minor": -debit_after})
 

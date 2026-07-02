@@ -5,18 +5,11 @@ from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.accounts.models import Account
+from apps.common.api_helpers import account_or_404
 from apps.common.throttling import TransfersRateThrottle
 from apps.transfers.models import Transfer
 from apps.transfers.serializers import TransferCreateSerializer, TransferSerializer
 from apps.transfers.services import initiate_transfer
-
-
-def _account_or_404(account_id):
-    account = Account.objects.filter(account_id=account_id).first()
-    if account is None:
-        raise NotFound(f"Account {account_id} not found.")
-    return account
 
 
 @extend_schema(
@@ -43,10 +36,10 @@ def create_transfer(request):
     serializer = TransferCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)  # → 422 validation_error
     data = serializer.validated_data
-    sender = _account_or_404(data["sender_account_id"])
+    sender = account_or_404(data["sender_account_id"])
     if sender.owner_id != request.user.id:
         raise PermissionDenied("You do not own the sender account.")
-    receiver = _account_or_404(data["receiver_account_id"])
+    receiver = account_or_404(data["receiver_account_id"])
     transfer, created = initiate_transfer(
         sender=sender, receiver=receiver, amount_minor=data["amount_minor"],
         currency=data["currency"], idempotency_key=idempotency_key,

@@ -1,23 +1,16 @@
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.exceptions import NotFound, ParseError, PermissionDenied
+from rest_framework.exceptions import ParseError, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.accounts import services
-from apps.accounts.models import Account
 from apps.accounts.serializers import AccountCreateSerializer
+from apps.common.api_helpers import account_or_404
 from apps.ledger.models import LedgerEntry
 
 LEDGER_PAGE = 50
-
-
-def _account_or_404(account_id):
-    account = Account.objects.filter(account_id=account_id).first()
-    if account is None:
-        raise NotFound(f"Account {account_id} not found.")
-    return account
 
 
 @extend_schema(
@@ -58,13 +51,12 @@ def create_account(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def account_balance(request, account_id):
-    account = _account_or_404(account_id)
+    account = account_or_404(account_id)
     if account.owner_id != request.user.id:
         raise PermissionDenied("You do not own this account.")
-    last = LedgerEntry.objects.filter(account=account).order_by("-id").first()
     return Response({
         "account_id": account.account_id,
-        "balance_minor": last.balance_after if last else 0,
+        "balance_minor": LedgerEntry.balance_for(account.id),
         "currency": account.currency,
         "status": account.status,
     })
@@ -91,7 +83,7 @@ def account_balance(request, account_id):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def account_ledger(request, account_id):
-    account = _account_or_404(account_id)
+    account = account_or_404(account_id)
     if account.owner_id != request.user.id:
         raise PermissionDenied("You do not own this account.")
     qs = LedgerEntry.objects.filter(account=account)

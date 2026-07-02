@@ -14,6 +14,8 @@ def reconcile():
     violations = []
 
     # 1. Per account: every entry's balance_after is the running signed sum; USER never goes negative.
+    # O(total entries) in Python — fine at this scale; at production volume this becomes a windowed
+    # SQL SUM() OVER (PARTITION BY account ORDER BY id) comparison, or a per-partition incremental check.
     for account in Account.objects.all():
         running = 0
         for entry in LedgerEntry.objects.filter(account=account).order_by("id"):

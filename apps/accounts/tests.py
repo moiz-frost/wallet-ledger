@@ -152,3 +152,12 @@ def test_api_create_account_duplicate_id_409(api_client):
 def test_api_create_account_requires_auth():
     resp = APIClient().post("/api/v1/accounts/", {"account_id": "x", "currency": "AED"}, format="json")
     assert resp.status_code == 401
+
+
+@pytest.mark.django_db
+def test_api_create_account_normalizes_and_validates_currency(api_client):
+    ok = api_client.post("/api/v1/accounts/", {"account_id": "cu1", "currency": "usd"}, format="json")
+    assert ok.status_code == 201
+    assert ok.json()["data"]["currency"] == "USD"  # normalized to uppercase
+    bad = api_client.post("/api/v1/accounts/", {"account_id": "cu2", "currency": "xyz"}, format="json")
+    assert bad.status_code == 422

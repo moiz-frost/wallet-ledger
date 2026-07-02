@@ -55,3 +55,9 @@ class LedgerEntry(models.Model):
             f"{self.direction} {self.amount_minor} {self.currency} "
             f"acct={self.account_id} ({self.kind})"
         )
+
+    @classmethod
+    def balance_for(cls, account_id):
+        """Derived balance: balance_after of the account's latest entry (0 if none)."""
+        last = cls.objects.filter(account_id=account_id).order_by("-id").first()
+        return last.balance_after if last else 0

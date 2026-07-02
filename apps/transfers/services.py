@@ -22,11 +22,6 @@ from apps.transfers.validators import (
 logger = logging.getLogger("wallet.transfers")
 
 
-def _latest_balance(account_id):
-    last = LedgerEntry.objects.filter(account_id=account_id).order_by("-id").first()
-    return last.balance_after if last else 0
-
-
 def _replay(existing, *, receiver_id, amount_minor, currency):
     """A reused key must carry the SAME request, else it's a conflict (409), not a replay."""
     if (existing.receiver_id != receiver_id or existing.amount_minor != amount_minor
@@ -85,7 +80,7 @@ def initiate_transfer(*, sender, receiver, amount_minor, currency, idempotency_k
         return _replay(existing, receiver_id=receiver.id, amount_minor=amount_minor, currency=currency)
 
     # Fast, advisory balance check — fail the API early. The worker re-checks authoritatively.
-    balance = _latest_balance(sender.id)
+    balance = LedgerEntry.balance_for(sender.id)
     if balance < amount_minor:
         raise InsufficientFundsError(details={"shortfall_minor": amount_minor - balance})
 

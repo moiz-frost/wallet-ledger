@@ -38,8 +38,7 @@ def _sfx():
 
 
 def _balance(account):
-    last = LedgerEntry.objects.filter(account=account).order_by("-id").first()
-    return last.balance_after if last else 0
+    return LedgerEntry.balance_for(account.id)
 
 
 def _provision(fund):

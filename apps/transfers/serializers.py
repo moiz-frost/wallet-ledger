@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from apps.common.api_helpers import normalize_currency
 from apps.transfers.models import Transfer
 
 
@@ -8,6 +9,9 @@ class TransferCreateSerializer(serializers.Serializer):
     receiver_account_id = serializers.CharField(max_length=64)
     amount_minor = serializers.IntegerField(min_value=1)  # positive integer minor units
     currency = serializers.CharField(min_length=3, max_length=3)
+
+    def validate_currency(self, value):
+        return normalize_currency(value)
 
 
 class TransferSerializer(serializers.ModelSerializer):

@@ -7,7 +7,10 @@ from django.utils import timezone
 from apps.transfers.models import Transfer
 from apps.transfers.services import dead_letter_transfer, process_transfer
 
-STUCK_AFTER_SECONDS = 120
+# Recover a transfer only once it's been idle well past the worst-case processing time (which is
+# sub-second here). Kept below the Celery visibility_timeout so a genuinely in-flight task isn't
+# re-driven; re-driving is safe anyway (process_transfer is idempotent), this just avoids churn.
+STUCK_AFTER_SECONDS = 300
 
 
 @shared_task(bind=True, max_retries=5)

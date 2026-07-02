@@ -217,8 +217,9 @@ half-done work.
   dropped. (Insufficient funds is a *business success* that emits `TransferFailed`, not a dead-letter.)
 - **Reconciliation** (Celery beat, distinct from the sweeper — it verifies *integrity*, not delivery):
   asserts every account `balance == SUM(credits) − SUM(debits)`, per-`transaction_id` zero-sum, and
-  **system-wide `SUM(all balances) == 0`** (no money created/destroyed). On any mismatch → metric +
-  alert + report; **never auto-mutates**.
+  **system-wide `SUM(credits) == SUM(debits)` per currency** (no money created/destroyed). On any
+  mismatch it **logs an error** (the hook for a metric/alert) and returns the violations; it **never
+  auto-mutates**.
 
 **Correctness guarantees:** no partial updates (atomic txn); no double-spend (lock + re-check at
 posting); no lost or double-applied transfer (outbox + ledger `UNIQUE(reference,direction)`); no negative USER balance (in-lock service
